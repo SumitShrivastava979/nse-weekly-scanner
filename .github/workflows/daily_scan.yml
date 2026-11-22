@@ -30,12 +30,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release download state-v1 -p "scanner_state.zip"
-          python -m zipfile -e scanner_state.zip .
-          if [ -d "parquet" ] && [ ! -d "data/parquet" ]; then
-            mkdir -p data
-            mv parquet data/
-            mv *.duckdb data/ 2>/dev/null || true
-          fi
+          python -c "import zipfile, pathlib; z=zipfile.ZipFile('scanner_state.zip'); [ (lambda name: (pathlib.Path(name).parent.mkdir(parents=True, exist_ok=True), pathlib.Path(name).write_bytes(z.read(i))))(('data/' + i.filename.replace('\\\\', '/').lstrip('/')) if not i.filename.replace('\\\\', '/').lstrip('/').startswith('data/') else i.filename.replace('\\\\', '/').lstrip('/')) for i in z.infolist() if not i.filename.replace('\\\\', '/').endswith('/') ]; print('Extracted files:', len(list(pathlib.Path('data').rglob('*'))))"
 
       - name: Run EOD Updater & Full Scan
         run: python -u -m src.data.daily_updater
