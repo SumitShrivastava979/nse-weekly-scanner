@@ -4,7 +4,7 @@ on:
   schedule:
     # 11:15 UTC = 4:45 PM IST (Monday to Friday)
     - cron: '15 11 * * 1-5'
-  workflow_dispatch: # Allows manual 1-click test runs anytime
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -30,7 +30,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release download state-v1 -p "scanner_state.zip"
-          unzip -o scanner_state.zip
+          python -m zipfile -e scanner_state.zip .
 
       - name: Run EOD Updater & Full Scan
         run: python -u -m src.data.daily_updater
@@ -46,5 +46,5 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          zip -rq scanner_state.zip data/parquet data/scanner_state.duckdb
+          python -c "import zipfile, pathlib; z=zipfile.ZipFile('scanner_state.zip','w',zipfile.ZIP_DEFLATED); [z.write(p, p.as_posix()) for p in pathlib.Path('data').rglob('*') if p.is_file()]; z.close()"
           gh release upload state-v1 scanner_state.zip --clobber
