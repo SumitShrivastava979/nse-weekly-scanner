@@ -1,0 +1,47 @@
+universe:
+  reference_symbols:
+    - MACPOWER
+    - SAMBHV
+    - INFY
+    - TATAMOTORS
+  case_study_indices:
+    NIFTY50: "^NSEI"
+  allowed_series:
+    - EQ
+  provisional_min_median_turnover_inr: 10000000
+
+indicators:
+  supertrend_fast:
+    length: 7
+    multiplier: 3.0
+  supertrend_slow:
+    length: 10
+    multiplier: 3.0
+  rsi_zones:
+    lengths: [7, 14, 21, 28]
+    overbought: 70.0
+    oversold: 30.0
+    confirmation_bars: 3
+    fix_85_15_bug: true
+  ema_lengths: [20, 50, 63, 100, 200]
+  yearly_convention: "CAL_JAN_DEC"
+  half_yearly_convention: "FY_APR_SEP"
+  price_mode_default: "split_only"
+
+tolerances_atr_multiples:
+  near_engulfing_open_gap: 0.15
+  supertrend_proximity: 0.50
+  sr_cluster_merge_band: 0.35
+  zone_touch_band: 0.15
+  zone_retest_band: 0.25
+  breakout_buffer: 0.05
+  invalidation_buffer: 0.15
+  countertrend_overhead_guard: 1.50
+  distant_zone_cutoff: 6.00
+
+research_windows:
+  max_zone_retests: 3
+  shakeout_reentry_weeks: 4
+  confluence_base_min_weeks: 3
+  close_strength_top_pct: 0.30
+  close_weakness_bottom_pct: 0.30

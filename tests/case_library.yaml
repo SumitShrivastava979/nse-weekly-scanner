@@ -1,0 +1,50 @@
+# Annotated Historical Case Library (Phase A)
+# Strictly separates objective mechanical verification targets from discretionary interpretation.
+
+cases:
+  - case_id: "NIFTY50_2025_2026_SEQUENCE"
+    symbol: "NIFTY50"
+    isin: "IDX_NIFTY50"
+    price_mode: "split_only"
+    chart_adjustment_setting: "index_unadjusted"
+    events:
+      - label: "Point 1 - Upper Supply Zone Formation"
+        approx_window: ["2024-09-01", "2024-11-15"]
+        objective_check: "RSI overbought streak creates active RSI_SUPPLY zone near prior highs."
+        discretionary_interpretation: "Strong red bar marked upper supply ceiling; subsequent rallies expected to face rejection."
+      - label: "Point 2 - Supply Revisit & Bearish Rejection"
+        approx_window: ["2025-11-01", "2026-03-15"]
+        objective_check: "Price revisits upper supply zone and triggers SUPPLY_REJECTION / FAILED_BREAKOUT followed by OPEN_BELOW_FLOOR below Yearly Pivot."
+        discretionary_interpretation: "Bulls lost battle at supply; opening below Yearly Pivot compromised nearby EMAs and pointed toward W_EMA_200."
+      - label: "Point 3 & 4 - Countertrend Bounce Capped at Overhead Pivot"
+        approx_window: ["2026-03-15", "2026-09-15"]
+        objective_check: "Rebound from lower decline triggers bullish pattern tagged TIER_2_COUNTERTREND while overhead Y_P / ST caps advance."
+        discretionary_interpretation: "First rebound expected to fail at Pivot/EMA resistance and return to rising 200-week EMA."
+      - label: "Point 5 - W_EMA_200 + Demand Zone Base & Current 3rd Supply Test"
+        approx_window: ["2026-09-15", "2026-11-22"]
+        objective_check: "Price holds lower support/demand region, rallies into upper supply zone triggering SUPPLY_APPROACH (not yet SUPPLY_BREAKOUT)."
+        discretionary_interpretation: "5-week absorption base launched rally; 3rd approach to supply raises breakout odds (hypothesis to test, not guaranteed)."
+
+  - case_id: "MACPOWER_2025_2026_DEMAND_AND_FLIP"
+    symbol: "MACPOWER"
+    isin: "INE155Z01011"
+    price_mode: "split_only"
+    chart_adjustment_setting: "split_bonus_only_no_dividends"
+    objective_check: "March 2025 RSI(14) oversold streak creates Demand Zone ~[625-792 range]; intermediate 2024/2026 RSI Supply Zones tracked in persistent Zone Registry; split_only ST(7,3) & ST(10,3) match TradingView (~1527.8 / 1576.5)."
+    discretionary_interpretation: "Distant 625 demand zone is too far below 2000s; broken intermediate supply zones act as candidate/confirmed support closer to current price."
+
+  - case_id: "SAMBHV_2025_2026_RSI7_ZONE"
+    symbol: "SAMBHV"
+    isin: "INE12NJ01018"
+    price_mode: "split_only"
+    chart_adjustment_setting: "split_bonus_only_no_dividends"
+    objective_check: "Short history (~73 weeks) leaves W_EMA_200 unready (NaN) while W_EMA_63 is ready; faster RSI(7) captures Dec 2025-Jan 2026 demand zone near 90.9-98.0 where RSI(14) stayed above 30; ST lines match TradingView (122.9 / 125.8)."
+    discretionary_interpretation: "Requires multi-RSI length zone detection so valid demand zones on newer listings are not missed."
+
+  - case_id: "NEGATIVE_SYNTHETIC_FAILED_BREAKOUT_AND_TRAP"
+    symbol: "SYNTHETIC_NEG"
+    isin: "SYNTH_0001"
+    price_mode: "split_only"
+    chart_adjustment_setting: "synthetic"
+    objective_check: "Verify that a close above supply ONLY sets state to BROKEN_CANDIDATE_FLIP (not CONFIRMED_FLIPPED), and an immediate fall back below zone_low reverts role without falsely firing BREAKOUT_RETEST."
+    discretionary_interpretation: "Prevents confirmation bias and ensures failed breakouts / bull traps are captured accurately."

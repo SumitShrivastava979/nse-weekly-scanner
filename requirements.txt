@@ -1,0 +1,7 @@
+﻿pandas
+numpy
+duckdb
+pyarrow
+pyyaml
+requests
+yfinance

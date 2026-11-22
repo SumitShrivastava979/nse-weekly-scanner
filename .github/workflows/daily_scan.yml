@@ -1,0 +1,50 @@
+﻿name: NSE Daily EOD Scan
+
+on:
+  schedule:
+    # 11:15 UTC = 4:45 PM IST (Monday to Friday)
+    - cron: '15 11 * * 1-5'
+  workflow_dispatch: # Allows manual 1-click test runs anytime
+
+permissions:
+  contents: write
+
+jobs:
+  run-scanner:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download latest Parquet & DuckDB state
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download state-v1 -p "scanner_state.zip"
+          unzip -o scanner_state.zip
+
+      - name: Run EOD Updater & Full Scan
+        run: python -u -m src.data.daily_updater
+
+      - name: Send Deduplicated Gmail Digest
+        env:
+          SCANNER_GMAIL_USER: ${{ secrets.SCANNER_GMAIL_USER }}
+          SCANNER_GMAIL_APP_PASSWORD: ${{ secrets.SCANNER_GMAIL_APP_PASSWORD }}
+          SCANNER_RECIPIENT_EMAIL: ${{ secrets.SCANNER_RECIPIENT_EMAIL }}
+        run: python -u -m src.notify.email_digest
+
+      - name: Upload updated state back to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          zip -rq scanner_state.zip data/parquet data/scanner_state.duckdb
+          gh release upload state-v1 scanner_state.zip --clobber
