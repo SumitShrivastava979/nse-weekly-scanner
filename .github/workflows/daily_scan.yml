@@ -31,6 +31,11 @@ jobs:
         run: |
           gh release download state-v1 -p "scanner_state.zip"
           python -m zipfile -e scanner_state.zip .
+          if [ -d "parquet" ] && [ ! -d "data/parquet" ]; then
+            mkdir -p data
+            mv parquet data/
+            mv *.duckdb data/ 2>/dev/null || true
+          fi
 
       - name: Run EOD Updater & Full Scan
         run: python -u -m src.data.daily_updater
