@@ -1,0 +1,255 @@
+﻿from __future__ import annotations
+
+import math
+import re
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import requests
+from bs4 import BeautifulSoup
+
+ROOT = Path(__file__).resolve().parents[2]
+CACHE_FILE = ROOT / "data" / "parquet" / "fundamentals_cache.parquet"
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/128.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+
+def _to_float(txt: str | None) -> float | None:
+    if not txt:
+        return None
+    cleaned = re.sub(r"[^0-9.\-]", "", txt.replace(",", ""))
+    if cleaned in ("", "-", ".", "-."):
+        return None
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def _parse_table_row(soup: BeautifulSoup, section_id: str, row_prefix: str) -> tuple[list[str], list[float | None]]:
+    sec = soup.find("section", id=section_id)
+    if not sec:
+        return [], []
+    tbl = sec.find("table")
+    if not tbl:
+        return [], []
+
+    headers = [th.get_text(strip=True) for th in tbl.select("thead th")][1:]
+    for tr in tbl.select("tbody tr"):
+        cells = tr.find_all("td")
+        if not cells:
+            continue
+        label = cells[0].get_text(strip=True).rstrip("+").strip()
+        if label.lower().startswith(row_prefix.lower()):
+            vals = [_to_float(td.get_text(strip=True)) for td in cells[1:]]
+            return headers[: len(vals)], vals
+    return headers, []
+
+
+def fetch_screener_symbol(symbol: str, session: requests.Session | None = None) -> dict[str, Any] | None:
+    sess = session or requests.Session()
+    soup = None
+    used_scope = "consolidated"
+
+    for scope in ("consolidated", "standalone"):
+        url = (
+            f"https://www.screener.in/company/{symbol}/consolidated/"
+            if scope == "consolidated"
+            else f"https://www.screener.in/company/{symbol}/"
+        )
+        try:
+            resp = sess.get(url, headers=HEADERS, timeout=15)
+            if resp.status_code == 429:
+                time.sleep(5.0)
+                resp = sess.get(url, headers=HEADERS, timeout=15)
+            if resp.status_code != 200:
+                continue
+            cand = BeautifulSoup(resp.text, "html.parser")
+            _, q_test = _parse_table_row(cand, "quarters", "Net Profit")
+            if len([v for v in q_test if v is not None]) >= 2:
+                soup = cand
+                used_scope = scope
+                break
+            if soup is None:
+                soup = cand
+                used_scope = scope
+        except Exception:
+            continue
+
+    if soup is None:
+        return None
+
+    ratios: dict[str, float | None] = {}
+    for li in soup.select("#top-ratios li"):
+        name_el = li.select_one(".name")
+        val_el = li.select_one(".number")
+        if name_el and val_el:
+            ratios[name_el.get_text(strip=True)] = _to_float(val_el.get_text(strip=True))
+
+    cur_price = ratios.get("Current Price")
+    stock_pe = ratios.get("Stock P/E")
+    book_val = ratios.get("Book Value")
+    roce = ratios.get("ROCE")
+    roe = ratios.get("ROE")
+    mcap_cr = ratios.get("Market Cap")
+
+    intrinsic_val = ratios.get("Intrinsic Value")
+    if intrinsic_val is None and cur_price and stock_pe and book_val and stock_pe > 0 and book_val > 0:
+        ttm_eps = cur_price / stock_pe
+        intrinsic_val = round(math.sqrt(22.5 * ttm_eps * book_val), 2)
+
+    # 1. Annual Net Profit (FY vs Prev FY)
+    pl_headers, pl_vals = _parse_table_row(soup, "profit-loss", "Net Profit")
+    ann_pairs = [(h, v) for h, v in zip(pl_headers, pl_vals) if v is not None and h.upper() != "TTM"]
+    ttm_pair = [(h, v) for h, v in zip(pl_headers, pl_vals) if v is not None and h.upper() == "TTM"]
+
+    curr_fy_label, curr_fy_np = ("", None)
+    prev_fy_label, prev_fy_np = ("", None)
+    if ttm_pair and ann_pairs and abs(ttm_pair[-1][1] - ann_pairs[-1][1]) > 0.01:
+        curr_fy_label, curr_fy_np = ttm_pair[-1]
+        prev_fy_label, prev_fy_np = ann_pairs[-1]
+    elif len(ann_pairs) >= 2:
+        curr_fy_label, curr_fy_np = ann_pairs[-1]
+        prev_fy_label, prev_fy_np = ann_pairs[-2]
+
+    # 2 & 3. Quarterly Net Profit (YoY same quarter + QoQ previous quarter)
+    q_headers, q_vals = _parse_table_row(soup, "quarters", "Net Profit")
+    q_pairs = [(h, v) for h, v in zip(q_headers, q_vals) if v is not None and h.upper() != "TTM"]
+
+    latest_q_label, latest_q_np = q_pairs[-1] if len(q_pairs) >= 1 else ("", None)
+    prev_q_label, prev_q_np = q_pairs[-2] if len(q_pairs) >= 2 else ("", None)
+    yoy_q_label, yoy_q_np = q_pairs[-5] if len(q_pairs) >= 5 else ("", None)
+
+    # 4. Debt-to-Equity from Balance Sheet
+    _, eq_vals = _parse_table_row(soup, "balance-sheet", "Equity Capital")
+    _, res_vals = _parse_table_row(soup, "balance-sheet", "Reserves")
+    _, bor_vals = _parse_table_row(soup, "balance-sheet", "Borrowings")
+
+    eq_latest = next((v for v in reversed(eq_vals) if v is not None), None)
+    res_latest = next((v for v in reversed(res_vals) if v is not None), None)
+    bor_latest = next((v for v in reversed(bor_vals) if v is not None), None)
+
+    debt_to_equity: float | None = None
+    if bor_latest is not None and eq_latest is not None and res_latest is not None:
+        net_worth = eq_latest + res_latest
+        debt_to_equity = round(bor_latest / net_worth, 2) if net_worth > 0 else 99.0
+
+    # Score on 10-point scale
+    pts = 0.0
+    fy_higher = (curr_fy_np is not None and prev_fy_np is not None and curr_fy_np > prev_fy_np)
+    yoy_q_higher = (latest_q_np is not None and yoy_q_np is not None and latest_q_np > yoy_q_np)
+    qoq_q_higher = (latest_q_np is not None and prev_q_np is not None and latest_q_np > prev_q_np)
+
+    if fy_higher:
+        pts += 3.0
+    if yoy_q_higher:
+        pts += 3.0
+    if debt_to_equity is not None:
+        if debt_to_equity <= 0.5:
+            pts += 2.0
+        elif debt_to_equity <= 1.0:
+            pts += 1.0
+    if qoq_q_higher:
+        pts += 1.0
+
+    price_below_iv = False
+    if cur_price is not None and intrinsic_val is not None and intrinsic_val > 0:
+        if cur_price <= intrinsic_val:
+            pts += 1.0
+            price_below_iv = True
+        elif cur_price <= intrinsic_val * 1.15:
+            pts += 0.5
+
+    if pts >= 8.5:
+        rating = "Excellent"
+    elif pts >= 6.5:
+        rating = "Good"
+    elif pts >= 4.5:
+        rating = "Fair"
+    else:
+        rating = "Weak"
+
+    return {
+        "symbol": symbol,
+        "scope": used_scope,
+        "fund_rating": rating,
+        "fund_score": round(pts, 1),
+        "fy_higher": fy_higher,
+        "curr_fy_label": curr_fy_label,
+        "curr_fy_np": curr_fy_np,
+        "prev_fy_label": prev_fy_label,
+        "prev_fy_np": prev_fy_np,
+        "yoy_q_higher": yoy_q_higher,
+        "latest_q_label": latest_q_label,
+        "latest_q_np": latest_q_np,
+        "yoy_q_label": yoy_q_label,
+        "yoy_q_np": yoy_q_np,
+        "qoq_q_higher": qoq_q_higher,
+        "prev_q_label": prev_q_label,
+        "prev_q_np": prev_q_np,
+        "debt_to_equity": debt_to_equity,
+        "cur_price": cur_price,
+        "intrinsic_value": intrinsic_val,
+        "price_below_iv": price_below_iv,
+        "stock_pe": stock_pe,
+        "book_value": book_val,
+        "roce_pct": roce,
+        "roe_pct": roe,
+        "mcap_cr": mcap_cr,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def refresh_fundamentals_cache(symbols: list[str], ttl_days: int = 7, max_new_fetches: int = 60, pause_sec: float = 1.1) -> pd.DataFrame:
+    CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if CACHE_FILE.exists():
+        cache_df = pd.read_parquet(CACHE_FILE)
+    else:
+        cache_df = pd.DataFrame(columns=["symbol", "updated_at"])
+
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=ttl_days)
+
+    fresh_syms: set[str] = set()
+    if not cache_df.empty and "updated_at" in cache_df.columns:
+        ts = pd.to_datetime(cache_df["updated_at"], errors="coerce", utc=True)
+        fresh_syms = set(cache_df.loc[ts >= cutoff, "symbol"].astype(str))
+
+    to_fetch = [s for s in dict.fromkeys(symbols) if s and s not in fresh_syms][:max_new_fetches]
+    if to_fetch:
+        sess = requests.Session()
+        new_rows: list[dict[str, Any]] = []
+        for idx, sym in enumerate(to_fetch):
+            rec = fetch_screener_symbol(sym, session=sess)
+            if rec:
+                new_rows.append(rec)
+            if idx < len(to_fetch) - 1:
+                time.sleep(pause_sec)
+
+        if new_rows:
+            new_df = pd.DataFrame(new_rows)
+            if not cache_df.empty:
+                cache_df = cache_df[~cache_df["symbol"].isin(new_df["symbol"])]
+                cache_df = pd.concat([cache_df, new_df], ignore_index=True)
+            else:
+                cache_df = new_df
+            cache_df.to_parquet(CACHE_FILE, index=False)
+
+    return cache_df
+
+
+if __name__ == "__main__":
+    test_syms = ["DATAPATTNS", "GHCLTEXTIL", "APOLLOHOSP"]
+    df = refresh_fundamentals_cache(test_syms, ttl_days=0, max_new_fetches=3, pause_sec=1.0)
+    cols = ["symbol", "fund_rating", "fund_score", "fy_higher", "yoy_q_higher", "qoq_q_higher", "debt_to_equity", "cur_price", "intrinsic_value", "roce_pct"]
+    print(df[df["symbol"].isin(test_syms)][cols].to_string(index=False))

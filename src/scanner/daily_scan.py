@@ -12,6 +12,7 @@ import yaml
 
 from src.core.structure_engine import build_market_structure, build_obstacle_ladder
 from src.core.zone_registry import build_zone_history
+from src.data.screener_fundamentals import refresh_fundamentals_cache
 from src.scanner.event_engine import detect_events
 from src.scanner.position_manager import HoldingProfile, evaluate_position_and_brief
 
@@ -202,6 +203,17 @@ def run_full_scan() -> pd.DataFrame:
         params = yaml.safe_load(f)
 
     master = pd.read_parquet(UNIVERSE_FILE).set_index("ISIN")
+    cand_syms = (
+        scan_df.loc[(scan_df['is_tradable']) & (scan_df['priority_score'] >= 55.0)]
+        .sort_values(['priority_score', 'median_turnover_cr'], ascending=[False, False])['symbol']
+        .tolist()
+    )
+    try:
+        fund_df = refresh_fundamentals_cache(cand_syms, ttl_days=7, max_new_fetches=65, pause_sec=1.0)
+        print(f'Fundamentals cache ready ({len(fund_df)} symbols cached).')
+    except Exception as exc:
+        print(f'Fundamentals cache skipped: {exc}')
+
     con = duckdb.connect(str(DB_FILE))
     init_duckdb(con)
     holdings_df = con.execute("SELECT * FROM watchlist_holdings").fetchdf()

@@ -5,3 +5,5 @@ duckdb
 pyarrow
 plotly
 pyyaml
+requests
+beautifulsoup4
