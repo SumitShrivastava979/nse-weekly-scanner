@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import os
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -25,6 +25,181 @@ DB_FILE = ROOT / "data" / "scanner_state.duckdb"
 
 CANDLE_SET = {"STRICT_ENGULF", "NEAR_ENGULF", "MORNING_STAR", "HAMMER_REJECT"}
 RETEST_SET = {"BREAKOUT_RETEST", "DEMAND_RETEST", "ST_BOUNCE", "DEMAND_RECOVERY", "SUPPORT_RECLAIM"}
+GOLDEN_CROSS_SET = {"EMA_50_100_BULL", "EMA_50_200_BULL", "EMA_100_200_BULL"}
+
+
+def compute_granular_score(
+    struct_df: pd.DataFrame,
+    bar_idx: int,
+    ev_types: set[str],
+    ladder: dict[str, Any],
+    deliv_pct: float,
+) -> tuple[float, str]:
+    row = struct_df.iloc[bar_idx]
+    c = float(row["close"])
+    l = float(row["low"])
+    atr = float(row["atr_14"]) if pd.notna(row.get("atr_14")) and row["atr_14"] > 0 else max(c * 0.03, 1e-6)
+    st_reg = str(row["st_regime"])
+
+    has_brk = "SUPPLY_BREAKOUT" in ev_types
+    has_shk = "SHAKEOUT_REENTRY" in ev_types
+    has_cnd = bool(ev_types & CANDLE_SET)
+    has_ret = bool(ev_types & RETEST_SET)
+    has_base = "CONFLUENCE_BASE" in ev_types
+
+    lookback_start = max(0, bar_idx - 3)
+    recent_slice = struct_df.iloc[lookback_start : bar_idx + 1]
+    recent_gc = any(
+        col in recent_slice.columns and bool(recent_slice[col].fillna(False).any())
+        for col in ["ema_50_100_bull_cross", "ema_50_200_bull_cross", "ema_100_200_bull_cross"]
+    )
+
+    key_levels = [
+        row.get(k)
+        for k in ["W_EMA_100", "W_EMA_200", "Y_P", "HY_P", "Y_Fib_S1", "Y_Fib_S2", "HY_Fib_S1"]
+        if k in row.index and pd.notna(row.get(k))
+    ]
+    at_major_support = any(abs(l - float(lv)) <= 0.45 * atr and c >= float(lv) - 0.20 * atr for lv in key_levels)
+    near_any_ema = any(
+        k in row.index and pd.notna(row.get(k)) and abs(l - float(row[k])) <= 0.40 * atr and c >= float(row[k])
+        for k in ["W_EMA_20", "W_EMA_50", "W_EMA_100", "W_EMA_200"]
+    )
+
+    is_post_downtrend_rev = (st_reg != "Buy/Buy") and (has_cnd or has_base) and (at_major_support or recent_gc)
+
+    # Gate 1: Must be Buy/Buy OR verified post-downtrend reversal / golden cross
+    if st_reg != "Buy/Buy" and not is_post_downtrend_rev and not (st_reg == "Buy/Sell" and recent_gc and (has_cnd or has_ret)):
+        return 0.0, "NONE"
+
+    # Gate 2: Reject standalone retests without a candle, breakout, shakeout, base, or golden cross
+    if not (has_shk or has_brk or has_base or has_cnd or recent_gc):
+        return 0.0, "NONE"
+
+    # --- PILLAR 1: SuperTrend Regime (24 pts) ---
+    p1_st = 0.0
+    if st_reg == "Buy/Buy":
+        p1_st = 21.0
+        if bar_idx >= 3:
+            prev_regs = set(struct_df.iloc[bar_idx - 3 : bar_idx]["st_regime"].astype(str))
+            if any(r != "Buy/Buy" for r in prev_regs):
+                p1_st += 3.0
+    elif st_reg == "Buy/Sell":
+        p1_st = 15.0 if (recent_gc or at_major_support) else 11.0
+    else:
+        p1_st = 12.0 if is_post_downtrend_rev else 0.0
+
+    # --- PILLAR 2: Weekly EMAs 50/100/200 & Golden Crosses (18 pts) ---
+    e50 = row.get("W_EMA_50", np.nan)
+    e100 = row.get("W_EMA_100", np.nan)
+    e200 = row.get("W_EMA_200", np.nan)
+    p2_ema = 0.0
+    if pd.notna(e50) and pd.notna(e100) and pd.notna(e200) and c > e50 > e100 > e200:
+        p2_ema += 11.0
+    elif pd.notna(e50) and pd.notna(e200) and c > e50 > e200:
+        p2_ema += 8.5
+    elif pd.notna(e50) and c > e50:
+        p2_ema += 5.5
+    elif at_major_support:
+        p2_ema += 4.5
+
+    if recent_gc:
+        p2_ema += 5.0
+    if near_any_ema and (has_cnd or has_ret):
+        p2_ema += 2.0
+    p2_ema = min(18.0, p2_ema)
+
+    # --- PILLAR 3: Structural Trigger, Fib/Pivot Headroom & Delivery (28 pts) ---
+    p3_trig = 0.0
+    setup_label = "NONE"
+    if has_shk:
+        p3_trig = 18.0
+        setup_label = "SHAKEOUT_REENTRY"
+    elif has_brk and has_cnd:
+        p3_trig = 17.0
+        setup_label = "BREAKOUT + BULL_CANDLE"
+    elif has_brk:
+        p3_trig = 15.5
+        setup_label = "SUPPLY_BREAKOUT"
+    elif has_base:
+        p3_trig = 15.0
+        setup_label = "CONFLUENCE_BASE"
+    elif is_post_downtrend_rev:
+        p3_trig = 14.5
+        cnd_name = sorted(ev_types & CANDLE_SET)[0] if (ev_types & CANDLE_SET) else "BASE"
+        setup_label = f"REVERSAL_{cnd_name}"
+    elif has_cnd and has_ret:
+        p3_trig = 14.5
+        setup_label = "SUPPORT_RETEST + CANDLE"
+    elif recent_gc and (has_cnd or has_ret):
+        p3_trig = 14.0
+        setup_label = "GOLDEN_CROSS_TRIGGER"
+    elif has_cnd and (at_major_support or near_any_ema):
+        p3_trig = 13.0
+        setup_label = sorted(ev_types & CANDLE_SET)[0]
+    elif has_cnd:
+        p3_trig = 9.5
+        setup_label = sorted(ev_types & CANDLE_SET)[0]
+    elif recent_gc:
+        p3_trig = 11.5
+        setup_label = sorted(ev_types & GOLDEN_CROSS_SET)[0] if (ev_types & GOLDEN_CROSS_SET) else "EMA_GOLDEN_CROSS"
+
+    rr = ladder.get("indicative_rr", np.nan)
+    up_atr = ladder.get("upside_headroom_atr", np.nan)
+    p3_room = 1.5
+    if pd.notna(rr) and rr >= 1.8:
+        p3_room = 7.0
+    elif (pd.notna(rr) and rr >= 1.0) or (pd.notna(up_atr) and up_atr >= 1.5):
+        p3_room = 5.0
+    elif (pd.notna(rr) and rr >= 0.5) or (pd.notna(up_atr) and up_atr >= 0.8):
+        p3_room = 3.0
+
+    p3_deliv = 3.0 if (pd.notna(deliv_pct) and deliv_pct >= 50.0) else (1.5 if (pd.notna(deliv_pct) and deliv_pct >= 40.0) else 0.0)
+    p3_struct = min(28.0, p3_trig + p3_room + p3_deliv)
+
+    # --- PILLAR 4: Hilega-Milega Multi-TF (25 pts: Weekly 16 + Monthly 5 + Daily 4) ---
+    w_rsi9 = row.get("hm_rsi9", np.nan)
+    w_bull = bool(row.get("hm_bull_zone", False))
+    w_white = bool(row.get("hm_early_white", False))
+    w_cross = bool(row.get("hm_bull_cross", False))
+
+    p4_w = 0.0
+    if pd.notna(w_rsi9):
+        if w_rsi9 >= 83.0:
+            p4_w = 2.0
+        elif w_rsi9 >= 75.0:
+            p4_w = 9.0 if w_bull else 6.0
+        elif w_bull:
+            p4_w = 16.0
+        elif w_rsi9 > 50.0:
+            p4_w = 13.0
+        elif w_cross or w_white:
+            p4_w = 11.0
+
+    m_rsi9 = row.get("m_hm_rsi9", np.nan)
+    m_bull = bool(row.get("m_hm_bull_zone", False))
+    m_white = bool(row.get("m_hm_early_white", False))
+    p4_m = 0.0
+    if pd.notna(m_rsi9):
+        if m_rsi9 >= 83.0:
+            p4_m = 0.0
+        elif m_bull and m_rsi9 < 75.0:
+            p4_m = 5.0
+        elif m_rsi9 > 50.0 or m_white:
+            p4_m = 3.0
+
+    d_bull = bool(row.get("d_hm_bull_zone", False))
+    d_white = bool(row.get("d_hm_early_white", False))
+    d_rsi9 = row.get("d_hm_rsi9", np.nan)
+    p4_d = 4.0 if d_bull else (2.5 if (pd.notna(d_rsi9) and d_rsi9 > 50.0) or d_white else 0.0)
+    p4_hm = min(25.0, p4_w + p4_m + p4_d)
+
+    # --- PILLAR 5: Ehlers Fisher Transform(10) (5 pts) ---
+    ef_bull = bool(row.get("ef_10_bull", False))
+    ef_zero = bool(row.get("ef_10_zero_cross", False))
+    p5_ef = (3.0 if ef_bull else 0.0) + (2.0 if ef_zero else 0.0)
+
+    total = round(min(100.0, p1_st + p2_ema + p3_struct + p4_hm + p5_ef), 1)
+    return total, setup_label
 
 
 def _score_symbol(args: tuple[str, dict[str, Any], dict[str, Any], dict[str, Any] | None]) -> dict[str, Any] | None:
@@ -58,7 +233,8 @@ def _score_symbol(args: tuple[str, dict[str, Any], dict[str, Any], dict[str, Any
         )
         events = detect_events(struct, snaps, params)
 
-        last = struct.iloc[-1]
+        last_idx = len(struct) - 1
+        last = struct.iloc[last_idx]
         last_wk = str(pd.Timestamp(last["week_start"]).date())
         wk_events = [e for e in events if e.week_start == last_wk]
 
@@ -72,48 +248,11 @@ def _score_symbol(args: tuple[str, dict[str, Any], dict[str, Any], dict[str, Any
         ev_types = {e.event_type for e in clean_events}
         st_reg = str(last["st_regime"])
         is_conf = bool(last["is_confirmed"])
-
-        score = 0.0
-        setup_label = "NONE"
-
-        if st_reg == "Buy/Buy":
-            has_brk = "SUPPLY_BREAKOUT" in ev_types
-            has_shk = "SHAKEOUT_REENTRY" in ev_types
-            has_cnd = bool(ev_types & CANDLE_SET)
-            has_ret = bool(ev_types & RETEST_SET)
-            has_base = "CONFLUENCE_BASE" in ev_types
-
-            if has_shk:
-                score = 92.0 + (4.0 if has_cnd else 0.0)
-                setup_label = "SHAKEOUT_REENTRY"
-            elif has_brk and has_cnd:
-                score = 90.0
-                setup_label = "BREAKOUT + BULL_CANDLE"
-            elif has_brk:
-                score = 82.0
-                setup_label = "SUPPLY_BREAKOUT"
-            elif has_base:
-                score = 80.0
-                setup_label = "CONFLUENCE_BASE"
-            elif has_cnd and has_ret:
-                score = 78.0
-                setup_label = "SUPPORT_RETEST + CANDLE"
-            elif has_cnd:
-                score = 66.0
-                setup_label = sorted(ev_types & CANDLE_SET)[0]
-            elif has_ret:
-                score = 56.0
-                setup_label = sorted(ev_types & RETEST_SET)[0]
-
-            deliv = meta.get("median_delivery_pct", np.nan)
-            if pd.notna(deliv) and deliv >= 50.0 and score > 0:
-                score += 3.0
-        else:
-            if "CONFLUENCE_BASE" in ev_types or "DEMAND_RECOVERY" in ev_types:
-                score = 45.0
-                setup_label = "COUNTERTREND_BASE_RECOVERY"
+        deliv = meta.get("median_delivery_pct", np.nan)
 
         ladder = build_obstacle_ladder(last, snaps[-1], merge_band_atr=tol["sr_cluster_merge_band"])
+        score, setup_label = compute_granular_score(struct, last_idx, ev_types, ladder, deliv)
+
         r1 = ladder["nearest_resistance_1"]
         s1 = ladder["nearest_support_1"]
 
@@ -139,22 +278,27 @@ def _score_symbol(args: tuple[str, dict[str, Any], dict[str, Any], dict[str, Any
             "is_tradable": bool(meta["is_tradable_universe"]),
             "liquidity_tier": str(meta["liquidity_tier"]),
             "median_turnover_cr": round(float(meta["median_turnover_inr"]) / 1e7, 2) if pd.notna(meta["median_turnover_inr"]) else 0.0,
-            "median_delivery_pct": round(float(meta["median_delivery_pct"]), 1) if pd.notna(meta["median_delivery_pct"]) else np.nan,
+            "median_delivery_pct": round(float(deliv), 1) if pd.notna(deliv) else np.nan,
             "close": round(float(last["close"]), 2),
             "rsi_14": round(float(last["rsi_14"]), 1) if pd.notna(last.get("rsi_14")) else np.nan,
+            "hm_rsi9": round(float(last["hm_rsi9"]), 1) if pd.notna(last.get("hm_rsi9")) else np.nan,
             "st_regime": st_reg,
             "st_7_line": round(float(last["st_7_line"]), 2) if pd.notna(last.get("st_7_line")) else np.nan,
             "st_10_line": round(float(last["st_10_line"]), 2) if pd.notna(last.get("st_10_line")) else np.nan,
             "setup_label": setup_label,
-            "priority_score": round(score, 1),
+            "priority_score": score,
             "events_str": ", ".join(f"{e.event_type}[{e.target_id}]" for e in clean_events),
             "obstacle_above": f"{r1.level_ids[0]} @ {r1.cluster_mid:.2f}" if r1 else "Blue Sky",
             "floor_below": f"{s1.level_ids[0]} @ {s1.cluster_mid:.2f}" if s1 else "None",
             "indicative_rr": ladder["indicative_rr"],
+            "suggested_sl": ladder["suggested_sl"],
+            "suggested_t1": ladder["suggested_t1"],
+            "suggested_t2": ladder["suggested_t2"],
+            "suggested_t3": ladder["suggested_t3"],
             "bucket": (
-                "CONFIRMED_PRIORITY" if (score >= 75.0 and is_conf)
-                else ("DEVELOPING_PRIORITY" if (score >= 75.0 and not is_conf)
-                else ("WATCH_CANDIDATE" if score >= 55.0 else "NONE"))
+                "CONFIRMED_PRIORITY" if (score >= 73.0 and is_conf)
+                else ("DEVELOPING_PRIORITY" if (score >= 73.0 and not is_conf)
+                else ("WATCH_CANDIDATE" if score >= 66.0 else "NONE"))
             ),
         }
         return {"scan_row": row_out, "brief": brief}
@@ -171,10 +315,28 @@ def init_duckdb(con: duckdb.DuckDBPyConnection) -> None:
             mode VARCHAR DEFAULT 'TACTICAL',
             in_position BOOLEAN DEFAULT FALSE,
             entry_price DOUBLE,
+            stop_loss DOUBLE,
+            target_1 DOUBLE,
+            target_2 DOUBLE,
+            target_3 DOUBLE,
+            status VARCHAR DEFAULT 'ACTIVE',
+            exit_date VARCHAR,
+            exit_price DOUBLE,
             notes VARCHAR
         );
         """
     )
+    for col_def in [
+        "stop_loss DOUBLE",
+        "target_1 DOUBLE",
+        "target_2 DOUBLE",
+        "target_3 DOUBLE",
+        "status VARCHAR DEFAULT 'ACTIVE'",
+        "exit_date VARCHAR",
+        "exit_price DOUBLE",
+    ]:
+        con.execute(f"ALTER TABLE watchlist_holdings ADD COLUMN IF NOT EXISTS {col_def}")
+
     con.execute(
         """
         CREATE TABLE IF NOT EXISTS sent_alerts (
@@ -185,17 +347,6 @@ def init_duckdb(con: duckdb.DuckDBPyConnection) -> None:
         );
         """
     )
-    cnt = con.execute("SELECT COUNT(*) FROM watchlist_holdings").fetchone()[0]
-    if cnt == 0:
-        con.execute(
-            """
-            INSERT INTO watchlist_holdings (isin, symbol, mode, in_position, entry_price, notes)
-            VALUES
-                ('INE155Z01011', 'MACPOWER', 'TACTICAL', TRUE, 1750.0, 'Reference breakout hold'),
-                ('INE12NJ01018', 'SAMBHV', 'TACTICAL', FALSE, NULL, 'Watching 156.8-175.5 supply breakout'),
-                ('INE009A01021', 'INFY', 'LONG_TERM', FALSE, NULL, 'Large-cap IT structure watch')
-            """
-        )
 
 
 def run_full_scan() -> pd.DataFrame:
@@ -203,17 +354,6 @@ def run_full_scan() -> pd.DataFrame:
         params = yaml.safe_load(f)
 
     master = pd.read_parquet(UNIVERSE_FILE).set_index("ISIN")
-    cand_syms = (
-        scan_df.loc[(scan_df['is_tradable']) & (scan_df['priority_score'] >= 75.0)]
-        .sort_values(['priority_score', 'median_turnover_cr'], ascending=[False, False])['symbol']
-        .tolist()
-    )
-    try:
-        fund_df = refresh_fundamentals_cache(cand_syms, ttl_days=7, max_new_fetches=65, pause_sec=1.0)
-        print(f'Fundamentals cache ready ({len(fund_df)} symbols cached).')
-    except Exception as exc:
-        print(f'Fundamentals cache skipped: {exc}')
-
     con = duckdb.connect(str(DB_FILE))
     init_duckdb(con)
     holdings_df = con.execute("SELECT * FROM watchlist_holdings").fetchdf()
@@ -235,7 +375,7 @@ def run_full_scan() -> pd.DataFrame:
             meta = {"is_tradable_universe": False, "liquidity_tier": "UNKNOWN", "median_turnover_inr": 0.0, "median_delivery_pct": np.nan}
         tasks.append((str(fp), meta, params, hold_map.get(isin)))
 
-    print(f"Scanning {len(tasks)} NSE equities with empirical Phase C2 scoring...")
+    print(f"Scanning {len(tasks)} NSE equities with 5-pillar granular scoring (HM + EMA Crossovers + Structure + EF10)...")
     rows, briefs = [], []
     workers = max(1, min(8, (os.cpu_count() or 4) - 1))
     with ProcessPoolExecutor(max_workers=workers) as ex:
@@ -249,6 +389,18 @@ def run_full_scan() -> pd.DataFrame:
 
     scan_df = pd.DataFrame(rows).sort_values(["priority_score", "median_turnover_cr"], ascending=[False, False]).reset_index(drop=True)
     briefs_df = pd.DataFrame(briefs) if briefs else pd.DataFrame()
+
+    # Auto-sync Screener.in fundamentals for Primary Priority setups (>= 76.0)
+    cand_syms = (
+        scan_df.loc[(scan_df["is_tradable"]) & (scan_df["priority_score"] >= 76.0)]
+        .sort_values(["priority_score", "median_turnover_cr"], ascending=[False, False])["symbol"]
+        .tolist()
+    )
+    try:
+        fund_df = refresh_fundamentals_cache(cand_syms, ttl_days=7, max_new_fetches=50, pause_sec=0.9)
+        print(f"Fundamentals cache ready ({len(fund_df)} symbols cached).")
+    except Exception as exc:
+        print(f"Fundamentals cache skipped: {exc}")
 
     con.execute("CREATE OR REPLACE TABLE latest_scan AS SELECT * FROM scan_df")
     con.execute(
@@ -279,13 +431,13 @@ def run_full_scan() -> pd.DataFrame:
         """
     )
     for col_def in [
-        'median_turnover_cr DOUBLE',
-        'median_delivery_pct DOUBLE',
-        'rsi_14 DOUBLE',
-        'st_regime VARCHAR',
-        'indicative_rr DOUBLE',
+        "median_turnover_cr DOUBLE",
+        "median_delivery_pct DOUBLE",
+        "rsi_14 DOUBLE",
+        "st_regime VARCHAR",
+        "indicative_rr DOUBLE",
     ]:
-        con.execute(f'ALTER TABLE scan_history ADD COLUMN IF NOT EXISTS {col_def}')
+        con.execute(f"ALTER TABLE scan_history ADD COLUMN IF NOT EXISTS {col_def}")
 
     con.execute(
         """
@@ -301,23 +453,20 @@ def run_full_scan() -> pd.DataFrame:
             rsi_14, st_regime, setup_label, priority_score, events_str,
             obstacle_above, floor_below, indicative_rr, bucket
         FROM scan_df
-        WHERE priority_score >= 55.0
+        WHERE priority_score >= 66.0
         """
     )
     if not briefs_df.empty:
         con.execute("CREATE OR REPLACE TABLE latest_briefs AS SELECT * FROM briefs_df")
     con.close()
 
-    trad_prio = scan_df[(scan_df["is_tradable"]) & (scan_df["priority_score"] >= 75.0)]
-    print(f"\nScan Complete | Total Scanned: {len(scan_df)} | Tradable Priority Setups (>=75): {len(trad_prio)}")
+    trad_prio = scan_df[(scan_df["is_tradable"]) & (scan_df["priority_score"] >= 76.0)]
+    trad_watch = scan_df[(scan_df["is_tradable"]) & (scan_df["priority_score"] >= 60.0) & (scan_df["priority_score"] < 76.0)]
+    print(f"\nScan Complete | Total Scanned: {len(scan_df)} | Primary (>=73): {len(trad_prio)} | Secondary Watch (66-72): {len(trad_watch)}")
     if not trad_prio.empty:
-        cols = ["symbol", "week_start", "is_confirmed", "close", "setup_label", "priority_score", "median_turnover_cr", "obstacle_above"]
-        print("\n--- Top 15 Tradable Priority Setups ---")
-        print(trad_prio[cols].head(15).to_string(index=False))
-
-    if not briefs_df.empty:
-        print("\n--- Watchlist & Portfolio Position Briefs ---")
-        print(briefs_df[["symbol", "policy_mode", "action", "urgency", "close", "obstacle_above", "floor_below_1"]].to_string(index=False))
+        cols = ["symbol", "close", "setup_label", "priority_score", "hm_rsi9", "median_turnover_cr", "obstacle_above"]
+        print("\n--- Top 20 Primary Setups (>= 76) ---")
+        print(trad_prio[cols].head(20).to_string(index=False))
 
     return scan_df
 

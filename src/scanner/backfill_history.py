@@ -13,7 +13,7 @@ import yaml
 
 from src.core.structure_engine import build_market_structure, build_obstacle_ladder
 from src.core.zone_registry import build_zone_history
-from src.scanner.daily_scan import CANDLE_SET, RETEST_SET, init_duckdb
+from src.scanner.daily_scan import compute_granular_score, init_duckdb
 from src.scanner.event_engine import detect_events
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -80,58 +80,22 @@ def _backfill_symbol(args: tuple[str, dict[str, Any], dict[str, Any], str]) -> l
                 if k not in dedup_map or "_R21_" in e.target_id or "_R14_" in e.target_id:
                     dedup_map[k] = e
             clean_events = list(dedup_map.values())
-
             ev_types = {e.event_type for e in clean_events}
-            st_reg = str(bar["st_regime"])
             is_conf = bool(bar["is_confirmed"])
-
-            score = 0.0
-            setup_label = "NONE"
-
-            if st_reg == "Buy/Buy":
-                has_brk = "SUPPLY_BREAKOUT" in ev_types
-                has_shk = "SHAKEOUT_REENTRY" in ev_types
-                has_cnd = bool(ev_types & CANDLE_SET)
-                has_ret = bool(ev_types & RETEST_SET)
-                has_base = "CONFLUENCE_BASE" in ev_types
-
-                if has_shk:
-                    score = 92.0 + (4.0 if has_cnd else 0.0)
-                    setup_label = "SHAKEOUT_REENTRY"
-                elif has_brk and has_cnd:
-                    score = 90.0
-                    setup_label = "BREAKOUT + BULL_CANDLE"
-                elif has_brk:
-                    score = 82.0
-                    setup_label = "SUPPLY_BREAKOUT"
-                elif has_base:
-                    score = 80.0
-                    setup_label = "CONFLUENCE_BASE"
-                elif has_cnd and has_ret:
-                    score = 78.0
-                    setup_label = "SUPPORT_RETEST + CANDLE"
-                elif has_cnd:
-                    score = 66.0
-                    setup_label = sorted(ev_types & CANDLE_SET)[0]
-                elif has_ret:
-                    score = 56.0
-                    setup_label = sorted(ev_types & RETEST_SET)[0]
-
-                if pd.notna(deliv) and deliv >= 50.0 and score > 0:
-                    score += 3.0
-
-            if score < 55.0:
-                continue
 
             try:
                 ladder = build_obstacle_ladder(bar, snaps[i], merge_band_atr=tol["sr_cluster_merge_band"])
-                r1 = ladder["nearest_resistance_1"]
-                s1 = ladder["nearest_support_1"]
-                obs_str = f"{r1.level_ids[0]} @ {r1.cluster_mid:.2f}" if r1 else "Blue Sky"
-                flr_str = f"{s1.level_ids[0]} @ {s1.cluster_mid:.2f}" if s1 else "None"
-                rr_val = ladder["indicative_rr"]
             except Exception:
-                obs_str, flr_str, rr_val = "N/A", "N/A", 0.0
+                ladder = {"indicative_rr": np.nan, "upside_headroom_atr": np.nan, "nearest_resistance_1": None, "nearest_support_1": None}
+
+            score, setup_label = compute_granular_score(struct, i, ev_types, ladder, deliv)
+            if score < 66.0:
+                continue
+
+            r1 = ladder.get("nearest_resistance_1")
+            s1 = ladder.get("nearest_support_1")
+            obs_str = f"{r1.level_ids[0]} @ {r1.cluster_mid:.2f}" if r1 else "Blue Sky"
+            flr_str = f"{s1.level_ids[0]} @ {s1.cluster_mid:.2f}" if s1 else "None"
 
             out_rows.append(
                 {
@@ -146,16 +110,16 @@ def _backfill_symbol(args: tuple[str, dict[str, Any], dict[str, Any], str]) -> l
                     "median_delivery_pct": round(float(deliv), 1) if pd.notna(deliv) else np.nan,
                     "close": round(float(bar["close"]), 2),
                     "rsi_14": round(float(bar["rsi_14"]), 1) if pd.notna(bar.get("rsi_14")) else np.nan,
-                    "st_regime": st_reg,
+                    "st_regime": str(bar["st_regime"]),
                     "setup_label": setup_label,
-                    "priority_score": round(score, 1),
+                    "priority_score": score,
                     "events_str": ", ".join(f"{e.event_type}[{e.target_id}]" for e in clean_events),
                     "obstacle_above": obs_str,
                     "floor_below": flr_str,
-                    "indicative_rr": rr_val,
+                    "indicative_rr": ladder.get("indicative_rr", np.nan),
                     "bucket": (
-                        "CONFIRMED_PRIORITY" if (score >= 75.0 and is_conf)
-                        else ("DEVELOPING_PRIORITY" if (score >= 75.0 and not is_conf)
+                        "CONFIRMED_PRIORITY" if (score >= 73.0 and is_conf)
+                        else ("DEVELOPING_PRIORITY" if (score >= 73.0 and not is_conf)
                         else "WATCH_CANDIDATE")
                     ),
                 }
@@ -197,42 +161,7 @@ def run_backfill(start_week: str = "2025-01-01") -> None:
     hist_df = pd.DataFrame(all_rows)
     con = duckdb.connect(str(DB_FILE))
     init_duckdb(con)
-    con.execute(
-        """
-        CREATE TABLE IF NOT EXISTS scan_history (
-            isin VARCHAR,
-            symbol VARCHAR,
-            week_start VARCHAR,
-            week_end VARCHAR,
-            is_confirmed BOOLEAN,
-            is_tradable BOOLEAN,
-            liquidity_tier VARCHAR,
-            median_turnover_cr DOUBLE,
-            median_delivery_pct DOUBLE,
-            close DOUBLE,
-            rsi_14 DOUBLE,
-            st_regime VARCHAR,
-            setup_label VARCHAR,
-            priority_score DOUBLE,
-            events_str VARCHAR,
-            obstacle_above VARCHAR,
-            floor_below VARCHAR,
-            indicative_rr DOUBLE,
-            bucket VARCHAR,
-            logged_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (isin, week_start)
-        );
-        """
-    )
-    for col_def in [
-        "median_turnover_cr DOUBLE",
-        "median_delivery_pct DOUBLE",
-        "rsi_14 DOUBLE",
-        "st_regime VARCHAR",
-        "indicative_rr DOUBLE",
-    ]:
-        con.execute(f"ALTER TABLE scan_history ADD COLUMN IF NOT EXISTS {col_def}")
-
+    con.execute("DELETE FROM scan_history WHERE week_start >= ?", [start_week])
     if not hist_df.empty:
         con.execute(
             """
