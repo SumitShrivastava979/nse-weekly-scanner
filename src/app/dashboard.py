@@ -1,5 +1,6 @@
 ﻿from __future__ import annotations
 
+import datetime as dt
 import difflib
 import json
 import sys
@@ -124,6 +125,12 @@ def load_phase_c_history() -> pd.DataFrame:
     return df[df["direction"] == "BULLISH"].copy()
 
 
+def _jump_to_stock(symbol: str) -> None:
+    st.session_state["selected_symbol"] = symbol
+    st.session_state["nav_page"] = "2. Stock Deep-Dive & Scenario Brief"
+    st.rerun()
+
+
 def render_weekly_chart(isin: str, symbol: str, height: int = 540) -> None:
     with open(CONFIG_FILE, "r", encoding="utf-8") as f:
         params = yaml.safe_load(f)
@@ -176,7 +183,7 @@ def render_weekly_chart(isin: str, symbol: str, height: int = 540) -> None:
         st.plotly_chart(fig, use_container_width=True)
 
 
-def _format_scan_table(df: pd.DataFrame) -> None:
+def _format_scan_table(df: pd.DataFrame, table_key: str) -> None:
     display_cols = [
         "symbol",
         "setup_label",
@@ -193,18 +200,22 @@ def _format_scan_table(df: pd.DataFrame) -> None:
         "events_str",
     ]
     cols = [c for c in display_cols if c in df.columns]
-    st.dataframe(
-        df[cols],
+    view_df = df[cols].reset_index(drop=True)
+    event = st.dataframe(
+        view_df,
+        key=table_key,
         use_container_width=True,
         hide_index=True,
+        on_select="rerun",
+        selection_mode="single-row",
         column_config={
             "symbol": st.column_config.TextColumn("Symbol", width="small"),
             "setup_label": st.column_config.TextColumn("Setup", width="medium"),
-            "priority_score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%.0f"),
+            "priority_score": st.column_config.ProgressColumn("Pattern Score", min_value=0, max_value=100, format="%.0f"),
             "close": st.column_config.NumberColumn("Close (₹)", format="₹%.2f"),
             "obstacle_above": st.column_config.TextColumn("Obstacle Above", width="medium"),
             "floor_below": st.column_config.TextColumn("Floor Below", width="medium"),
-            "indicative_rr": st.column_config.NumberColumn("R:R", format="%.1fx"),
+            "indicative_rr": st.column_config.NumberColumn("Headroom:Floor", format="%.1fx"),
             "median_turnover_cr": st.column_config.NumberColumn("Turnover (Cr)", format="%.1f"),
             "median_delivery_pct": st.column_config.NumberColumn("Deliv %", format="%.1f%%"),
             "rsi_14": st.column_config.NumberColumn("RSI(14)", format="%.1f"),
@@ -213,20 +224,25 @@ def _format_scan_table(df: pd.DataFrame) -> None:
             "events_str": st.column_config.TextColumn("Triggered Events", width="large"),
         },
     )
+    if event and event.selection and event.selection.rows:
+        sel_idx = event.selection.rows[0]
+        clicked_sym = str(view_df.iloc[sel_idx]["symbol"])
+        _jump_to_stock(clicked_sym)
 
 
 def main() -> None:
     st.title("NSE Weekly Structure, Zone-Event & Position Engine")
-    page = st.sidebar.radio(
-        "Navigation",
-        [
-            "1. Daily Command Center",
-            "2. Stock Deep-Dive & Scenario Brief",
-            "3. Watchlist & Position Manager",
-            "4. Empirical Research Lab",
-            "5. Historical Signals Log",
-        ],
-    )
+    pages = [
+        "1. Daily Command Center",
+        "2. Stock Deep-Dive & Scenario Brief",
+        "3. Watchlist & Position Manager",
+        "4. Empirical Research Lab",
+        "5. Historical Signals Log",
+    ]
+    if "nav_page" not in st.session_state:
+        st.session_state["nav_page"] = pages[0]
+
+    page = st.sidebar.radio("Navigation", pages, key="nav_page")
 
     if not DB_FILE.exists():
         st.warning("Run python -m src.scanner.daily_scan first to populate scanner_state.duckdb.")
@@ -236,15 +252,70 @@ def main() -> None:
 
     if page == "1. Daily Command Center":
         only_tradable = st.sidebar.checkbox("Operationally Tradable Only (EQ, >= Rs 1 Cr)", value=True)
-        df = scan_df[scan_df["is_tradable"]].copy() if only_tradable else scan_df.copy()
 
-        wk_start = str(df["week_start"].iloc[0]) if not df.empty else "N/A"
-        wk_end = str(df["week_end"].iloc[0]) if not df.empty else "N/A"
-        wk_conf = bool(df["is_confirmed"].iloc[0]) if not df.empty else False
-        st.caption(f"**Active Scan Week:** {wk_start} to {wk_end}  |  **Weekly Candle Status:** {'Confirmed Close' if wk_conf else 'Developing Mid-Week'}")
+        latest_wk = str(scan_df["week_start"].iloc[0]) if not scan_df.empty else ""
+        hist_weeks = sorted(hist_df["week_start"].astype(str).unique().tolist()) if not hist_df.empty else []
+        all_weeks = sorted(set(hist_weeks + ([latest_wk] if latest_wk else [])))
+
+        if "selected_week" not in st.session_state or st.session_state["selected_week"] not in all_weeks:
+            st.session_state["selected_week"] = all_weeks[-1] if all_weeks else latest_wk
+
+        cur_wk = st.session_state["selected_week"]
+        wk_idx = all_weeks.index(cur_wk) if cur_wk in all_weeks else len(all_weeks) - 1
+
+        # Week Navigator Bar: Prev Week | Calendar Picker | Next Week | Latest
+        nav1, nav2, nav3, nav4 = st.columns([1.1, 2.2, 1.1, 1.1])
+        with nav1:
+            if st.button("◀ Prev Week", disabled=(wk_idx <= 0), use_container_width=True):
+                st.session_state["selected_week"] = all_weeks[wk_idx - 1]
+                st.rerun()
+        with nav2:
+            picked_date = st.date_input(
+                "Jump to Week (Calendar)",
+                value=dt.date.fromisoformat(cur_wk),
+                min_value=dt.date.fromisoformat(all_weeks[0]) if all_weeks else dt.date(2025, 1, 1),
+                max_value=dt.date.fromisoformat(all_weeks[-1]) + dt.timedelta(days=6) if all_weeks else dt.date.today(),
+                label_visibility="collapsed",
+            )
+            snapped_monday = (picked_date - dt.timedelta(days=picked_date.weekday())).isoformat()
+            if snapped_monday != cur_wk and all_weeks:
+                # Snap to exact Monday week or nearest available scanned week
+                target_wk = snapped_monday if snapped_monday in all_weeks else min(
+                    all_weeks, key=lambda w: abs((dt.date.fromisoformat(w) - dt.date.fromisoformat(snapped_monday)).days)
+                )
+                if target_wk != cur_wk:
+                    st.session_state["selected_week"] = target_wk
+                    st.rerun()
+        with nav3:
+            if st.button("Next Week ▶", disabled=(wk_idx >= len(all_weeks) - 1), use_container_width=True):
+                st.session_state["selected_week"] = all_weeks[wk_idx + 1]
+                st.rerun()
+        with nav4:
+            if st.button("Latest Week", disabled=(wk_idx == len(all_weeks) - 1), use_container_width=True):
+                st.session_state["selected_week"] = all_weeks[-1]
+                st.rerun()
+
+        is_latest = (cur_wk == latest_wk)
+        if is_latest:
+            active_df = scan_df.copy()
+        else:
+            active_df = hist_df[hist_df["week_start"].astype(str) == cur_wk].copy()
+            if "st_regime" not in active_df.columns:
+                active_df["st_regime"] = "Buy/Buy"
+
+        df = active_df[active_df["is_tradable"]].copy() if only_tradable else active_df.copy()
+
+        wk_end = str(df["week_end"].iloc[0]) if not df.empty else cur_wk
+        wk_conf = bool(df["is_confirmed"].iloc[0]) if not df.empty else True
+        mode_tag = "LIVE SCAN" if is_latest else "HISTORICAL ARCHIVE"
+        st.caption(
+            f"**{mode_tag}**  |  **Week:** {cur_wk} to {wk_end}  |  "
+            f"**Candle Status:** {'Confirmed Close' if wk_conf else 'Developing Mid-Week'}  |  "
+            f"*Click any stock row below to open its full chart & scenario brief.*"
+        )
 
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Universe Scanned", f"{len(df):,}")
+        c1.metric("Universe Scanned" if is_latest else "Logged Setups", f"{len(df):,}")
         c2.metric("Confirmed Priority (>=75)", int((df["bucket"] == "CONFIRMED_PRIORITY").sum()))
         c3.metric("Developing Priority (Mid-Week)", int((df["bucket"] == "DEVELOPING_PRIORITY").sum()))
         c4.metric("Watch Candidates (55-74)", int((df["bucket"] == "WATCH_CANDIDATE").sum()))
@@ -265,29 +336,34 @@ def main() -> None:
         if sym_search:
             df = df[df["symbol"].str.upper().str.contains(sym_search)]
 
-        prio = df[df["priority_score"] >= 75.0]
+        prio = df[df["priority_score"] >= 75.0].sort_values(["priority_score", "median_turnover_cr"], ascending=[False, False])
         st.subheader(f"Priority Setups — Buy/Buy Regime ({len(prio)})")
         if prio.empty:
-            st.info("No stocks match the current filter in the Priority tier.")
+            st.info("No stocks match the current filter in the Priority tier for this week.")
         else:
-            _format_scan_table(prio)
+            _format_scan_table(prio, table_key=f"prio_tbl_{cur_wk}")
 
-            with st.expander("Quick Chart & Scenario Preview (Priority Setups)", expanded=False):
-                preview_sym = st.selectbox("Select Priority Stock to Inspect", prio["symbol"].tolist(), key="cc_preview")
-                p_isin = str(prio[prio["symbol"] == preview_sym].iloc[0]["isin"])
-                render_weekly_chart(p_isin, preview_sym, height=440)
-
-        watch = df[(df["priority_score"] >= 55.0) & (df["priority_score"] < 75.0)]
+        watch = df[(df["priority_score"] >= 55.0) & (df["priority_score"] < 75.0)].sort_values(
+            ["priority_score", "median_turnover_cr"], ascending=[False, False]
+        )
         st.subheader(f"Secondary Watch Candidates — Score 55 to 74 ({len(watch)})")
         if watch.empty:
-            st.info("No stocks match the current filter in the Watch tier.")
+            st.info("No stocks match the current filter in the Watch tier for this week.")
         else:
-            _format_scan_table(watch.head(100))
+            _format_scan_table(watch.head(100), table_key=f"watch_tbl_{cur_wk}")
 
     elif page == "2. Stock Deep-Dive & Scenario Brief":
         symbols = sorted(scan_df["symbol"].unique().tolist())
-        default_idx = symbols.index("DATAPATTNS") if "DATAPATTNS" in symbols else (symbols.index("MACPOWER") if "MACPOWER" in symbols else 0)
+        saved_sym = st.session_state.get("selected_symbol", "")
+        if saved_sym in symbols:
+            default_idx = symbols.index(saved_sym)
+        elif "DATAPATTNS" in symbols:
+            default_idx = symbols.index("DATAPATTNS")
+        else:
+            default_idx = 0
+
         sel_sym = st.selectbox("Select NSE Stock (type to search)", symbols, index=default_idx)
+        st.session_state["selected_symbol"] = sel_sym
         row_meta = scan_df[scan_df["symbol"] == sel_sym].iloc[0]
         isin = row_meta["isin"]
 
@@ -343,11 +419,11 @@ def main() -> None:
         latest_px = scan_df.set_index("isin")["close"].to_dict()
 
         if not hist_df.empty:
-            st.markdown("#### Forward Cloud Scanner Ledger (scan_history, Score >= 75)")
+            st.markdown("#### Weekly Scan Archive (scan_history, Score >= 55)")
             h_view = hist_df.copy()
             h_view["current_close"] = h_view["isin"].map(latest_px)
             h_view["return_since_pct"] = ((h_view["current_close"] - h_view["close"]) / h_view["close"] * 100.0).round(2)
-            st.dataframe(h_view, use_container_width=True, hide_index=True)
+            st.dataframe(h_view.head(500), use_container_width=True, hide_index=True)
 
         ev_df = load_phase_c_history()
         if not ev_df.empty:

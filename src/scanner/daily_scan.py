@@ -249,31 +249,47 @@ def run_full_scan() -> pd.DataFrame:
             is_confirmed BOOLEAN,
             is_tradable BOOLEAN,
             liquidity_tier VARCHAR,
+            median_turnover_cr DOUBLE,
+            median_delivery_pct DOUBLE,
             close DOUBLE,
+            rsi_14 DOUBLE,
+            st_regime VARCHAR,
             setup_label VARCHAR,
             priority_score DOUBLE,
             events_str VARCHAR,
             obstacle_above VARCHAR,
             floor_below VARCHAR,
+            indicative_rr DOUBLE,
             bucket VARCHAR,
             logged_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             PRIMARY KEY (isin, week_start)
         );
         """
     )
+    for col_def in [
+        'median_turnover_cr DOUBLE',
+        'median_delivery_pct DOUBLE',
+        'rsi_14 DOUBLE',
+        'st_regime VARCHAR',
+        'indicative_rr DOUBLE',
+    ]:
+        con.execute(f'ALTER TABLE scan_history ADD COLUMN IF NOT EXISTS {col_def}')
+
     con.execute(
         """
         INSERT OR REPLACE INTO scan_history (
             isin, symbol, week_start, week_end, is_confirmed, is_tradable,
-            liquidity_tier, close, setup_label, priority_score, events_str,
-            obstacle_above, floor_below, bucket
+            liquidity_tier, median_turnover_cr, median_delivery_pct, close,
+            rsi_14, st_regime, setup_label, priority_score, events_str,
+            obstacle_above, floor_below, indicative_rr, bucket
         )
         SELECT
             isin, symbol, week_start, week_end, is_confirmed, is_tradable,
-            liquidity_tier, close, setup_label, priority_score, events_str,
-            obstacle_above, floor_below, bucket
+            liquidity_tier, median_turnover_cr, median_delivery_pct, close,
+            rsi_14, st_regime, setup_label, priority_score, events_str,
+            obstacle_above, floor_below, indicative_rr, bucket
         FROM scan_df
-        WHERE priority_score >= 75.0
+        WHERE priority_score >= 55.0
         """
     )
     if not briefs_df.empty:
