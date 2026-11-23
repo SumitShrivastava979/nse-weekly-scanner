@@ -71,6 +71,7 @@ def _send_telegram(text: str) -> None:
 
 
 def send_deduplicated_digest(dry_run: bool = False) -> None:
+    force_resend = os.getenv("FORCE_RESEND", "").strip().lower() in {"1", "true", "yes"}
     con = duckdb.connect(str(DB_FILE))
     scan_df = con.execute(
         """
@@ -87,7 +88,7 @@ def send_deduplicated_digest(dry_run: bool = False) -> None:
     new_rows = []
     for _, r in scan_df.iterrows():
         akey = f"{r['isin']}|{r['week_start']}|{r['bucket']}|{r['setup_label']}"
-        if akey not in sent_keys:
+        if force_resend or akey not in sent_keys:
             new_rows.append((akey, r))
 
     actionable_briefs = (
@@ -165,7 +166,7 @@ def send_deduplicated_digest(dry_run: bool = False) -> None:
             [akey, str(r["symbol"]), str(r["bucket"])],
         )
     con.close()
-    print(f"Sent Gmail digest to {recipient} ({len(new_rows)} alerts recorded in deduplication ledger).")
+    print(f"Sent Gmail & Telegram digest to {recipient} ({len(new_rows)} alerts processed; force_resend={force_resend}).")
 
 
 if __name__ == "__main__":

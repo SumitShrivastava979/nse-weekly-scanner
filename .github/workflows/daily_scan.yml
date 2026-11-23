@@ -5,6 +5,12 @@ on:
     # 11:15 UTC = 4:45 PM IST (Monday to Friday)
     - cron: '15 11 * * 1-5'
   workflow_dispatch:
+    inputs:
+      force_resend:
+        description: 'Force resend today alerts (ignore deduplication)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -42,6 +48,7 @@ jobs:
           SCANNER_RECIPIENT_EMAIL: ${{ secrets.SCANNER_RECIPIENT_EMAIL }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          FORCE_RESEND: ${{ inputs.force_resend }}
         run: python -u -m src.notify.email_digest
 
       - name: Upload updated state back to Release
