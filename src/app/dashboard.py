@@ -23,6 +23,7 @@ from src.core.structure_engine import build_market_structure
 from src.core.zone_registry import build_zone_history
 from src.data.screener_fundamentals import CACHE_FILE as FUND_CACHE_FILE
 from src.data.screener_fundamentals import refresh_fundamentals_cache
+from src.scanner.daily_scan import init_duckdb
 from src.scanner.event_engine import detect_events
 from src.scanner.position_manager import HoldingProfile, evaluate_position_and_brief
 
@@ -100,7 +101,7 @@ def _inject_custom_css() -> None:
             min-width: 42px;
         }
         .score-fill { height: 100%; border-radius: 4px; }
-        .score-num { font-weight: 600; font-size: 12px; min-width: 20px; text-align: right; }
+        .score-num { font-weight: 600; font-size: 12px; min-width: 22px; text-align: right; }
         .fund-badge {
             display: inline-block;
             padding: 2px 8px;
@@ -108,10 +109,10 @@ def _inject_custom_css() -> None:
             font-size: 11px;
             font-weight: 600;
         }
-        .fund-exc { background: rgba(94, 158, 132, 0.18); color: #7EC4A6; border: 1px solid rgba(126, 196, 166, 0.30); }
-        .fund-good { background: rgba(96, 150, 186, 0.18); color: #82B8D9; border: 1px solid rgba(130, 184, 217, 0.30); }
-        .fund-fair { background: rgba(194, 155, 82, 0.18); color: #D4B270; border: 1px solid rgba(212, 178, 112, 0.30); }
-        .fund-weak { background: rgba(181, 101, 101, 0.18); color: #C98282; border: 1px solid rgba(201, 130, 130, 0.30); }
+        .fund-exc { background: rgba(94, 158, 132, 0.16); color: #7EC4A6; border: 1px solid rgba(126, 196, 166, 0.28); }
+        .fund-good { background: rgba(96, 150, 186, 0.16); color: #82B8D9; border: 1px solid rgba(130, 184, 217, 0.28); }
+        .fund-fair { background: rgba(194, 155, 82, 0.16); color: #D4B270; border: 1px solid rgba(212, 178, 112, 0.28); }
+        .fund-weak { background: rgba(158, 123, 123, 0.18); color: #B89494; border: 1px solid rgba(184, 148, 148, 0.28); }
         .fund-na { color: #64748B; font-size: 11.5px; }
         .num-cell { text-align: right; font-variant-numeric: tabular-nums; }
         .lvl-cell { font-size: 11.5px; color: #C4D0DF; }
@@ -328,7 +329,7 @@ def render_weekly_chart(isin: str, symbol: str, height: int = 540) -> None:
 
     daily = pd.read_parquet(DAILY_DIR / f"{isin}.parquet")
     struct = build_market_structure(daily, price_mode="split_only")
-    zones, snaps = build_zone_history(struct)
+    _, snaps = build_zone_history(struct)
     events = detect_events(struct, snaps, params)
 
     last = struct.iloc[-1]
@@ -341,9 +342,10 @@ def render_weekly_chart(isin: str, symbol: str, height: int = 540) -> None:
         st.markdown("### Conditional Scenario Brief")
         st.info(f"**Action:** {brief['action']} ({brief['urgency']}) | **Regime:** {brief['st_regime']}")
         st.write(f"**Close ({last_wk}):** Rs {brief['close']} | **Confirmed:** {brief['is_confirmed']}")
+        st.write(f"**Suggested SL:** Rs {brief['stop_loss']} | **Confluence T1:** Rs {brief['target_1']}")
+        st.write(f"**Target T2:** Rs {brief['target_2']} | **Target T3:** Rs {brief['target_3']}")
         st.write(f"**Obstacle Above:** {brief['obstacle_above']}")
         st.write(f"**Floor Below #1:** {brief['floor_below_1']}")
-        st.write(f"**Floor Below #2:** {brief['floor_below_2']}")
         st.success(f"**Bull Trigger:** {brief['bullish_scenario']}")
         st.error(f"**Bear Invalidation:** {brief['bearish_scenario']}")
         if st.button(f"View {symbol} Fundamental Scorecard", use_container_width=True):
@@ -389,9 +391,9 @@ def _attach_fundamentals(df: pd.DataFrame, fund_df: pd.DataFrame) -> pd.DataFram
 def _score_color(score: float) -> str:
     if score >= 80.0:
         return "#5E9E84"  # Muted Sage Green
-    if score >= 65.0:
+    if score >= 70.0:
         return "#C29B52"  # Muted Warm Ochre
-    return "#B56565"      # Muted Dusty Terracotta
+    return "#9E7B7B"      # Soft Muted Dusty Rose
 
 
 def _fund_badge_html(rating: str) -> str:
@@ -469,6 +471,68 @@ def _render_wrapped_table(df: pd.DataFrame) -> None:
     </table>
     """
     st.markdown(table_html, unsafe_allow_html=True)
+
+
+def _evaluate_holdings_live(holdings_df: pd.DataFrame) -> pd.DataFrame:
+    if holdings_df.empty:
+        return pd.DataFrame()
+    with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+        params = yaml.safe_load(f)
+    tol = params["tolerances_atr_multiples"]
+
+    rows = []
+    for _, hrow in holdings_df.iterrows():
+        isin = str(hrow["isin"])
+        sym = str(hrow["symbol"])
+        fp = DAILY_DIR / f"{isin}.parquet"
+        if not fp.exists():
+            continue
+        daily = pd.read_parquet(fp)
+        struct = build_market_structure(
+            daily,
+            price_mode=params["indicators"]["price_mode_default"],
+            hy_convention=params["indicators"]["half_yearly_convention"],
+            ema_lengths=params["indicators"]["ema_lengths"],
+        )
+        if struct.empty:
+            continue
+        rz_cfg = params["indicators"]["rsi_zones"]
+        _, snaps = build_zone_history(
+            struct,
+            rsi_lengths=rz_cfg["lengths"],
+            ob=rz_cfg["overbought"],
+            os_level=rz_cfg["oversold"],
+            confirm_bars=rz_cfg["confirmation_bars"],
+            touch_band_atr=tol["zone_touch_band"],
+            retest_band_atr=tol["zone_retest_band"],
+            breakout_buf_atr=tol["breakout_buffer"],
+            invalid_buf_atr=tol["invalidation_buffer"],
+        )
+        events = detect_events(struct, snaps, params)
+        last = struct.iloc[-1]
+        last_wk = str(pd.Timestamp(last["week_start"]).date())
+        wk_evs = [e for e in events if e.week_start == last_wk]
+
+        hp = HoldingProfile(
+            isin=isin,
+            symbol=sym,
+            mode=str(hrow.get("mode") or "TACTICAL"),
+            in_position=bool(hrow.get("in_position", False)),
+            entry_price=hrow.get("entry_price") if pd.notna(hrow.get("entry_price")) else None,
+            stop_loss=hrow.get("stop_loss") if pd.notna(hrow.get("stop_loss")) else None,
+            target_1=hrow.get("target_1") if pd.notna(hrow.get("target_1")) else None,
+            target_2=hrow.get("target_2") if pd.notna(hrow.get("target_2")) else None,
+            target_3=hrow.get("target_3") if pd.notna(hrow.get("target_3")) else None,
+            status=str(hrow.get("status") or ("ACTIVE" if hrow.get("in_position") else "EXITED_WATCH")),
+            exit_date=str(hrow.get("exit_date")) if pd.notna(hrow.get("exit_date")) else None,
+            exit_price=float(hrow.get("exit_price")) if pd.notna(hrow.get("exit_price")) else None,
+        )
+        br = evaluate_position_and_brief(hp, last, snaps[-1], wk_evs, merge_band_atr=tol["sr_cluster_merge_band"])
+        br["notes"] = str(hrow.get("notes") or "")
+        br["exit_date"] = hp.exit_date or ""
+        br["exit_price"] = hp.exit_price
+        rows.append(br)
+    return pd.DataFrame(rows)
 
 
 def main() -> None:
@@ -556,14 +620,14 @@ def main() -> None:
 
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Universe Scanned" if is_latest else "Logged Setups", f"{len(df):,}")
-        c2.metric("Confirmed Priority (>=75)", int((df["bucket"] == "CONFIRMED_PRIORITY").sum()))
-        c3.metric("Developing Priority (Mid-Week)", int((df["bucket"] == "DEVELOPING_PRIORITY").sum()))
-        c4.metric("Watch Candidates (55-74)", int((df["bucket"] == "WATCH_CANDIDATE").sum()))
+        c2.metric("Confirmed Primary (>=73)", int((df["bucket"] == "CONFIRMED_PRIORITY").sum()))
+        c3.metric("Developing Primary (Mid-Week)", int((df["bucket"] == "DEVELOPING_PRIORITY").sum()))
+        c4.metric("Secondary Watch (68.5-72.9)", int(((df["priority_score"] >= 68.5) & (df["priority_score"] < 73.0) & (df["median_turnover_cr"] >= 3.0)).sum()))
 
         st.divider()
 
         f1, f2, f3, f4 = st.columns([1.8, 1.4, 1.3, 1.3])
-        active_setups = sorted([s for s in df[df["priority_score"] >= 55.0]["setup_label"].unique() if s != "NONE"])
+        active_setups = sorted([s for s in df[df["priority_score"] >= 68.5]["setup_label"].unique() if s != "NONE"])
         sel_setups = f1.multiselect("Filter by Setup Type", active_setups, default=[])
         sel_funds = f2.multiselect("Filter by Fundamentals", ["Excellent", "Good", "Fair", "Weak", "—"], default=[])
         tiers = sorted(df["liquidity_tier"].dropna().unique().tolist())
@@ -579,18 +643,17 @@ def main() -> None:
         if sym_search:
             df = df[df["symbol"].str.upper().str.contains(sym_search)]
 
-        prio = df[df["priority_score"] >= 75.0].sort_values(["priority_score", "median_turnover_cr"], ascending=[False, False])
-        watch = df[(df["priority_score"] >= 55.0) & (df["priority_score"] < 75.0)].sort_values(
+        prio = df[df["priority_score"] >= 73.0].sort_values(["priority_score", "median_turnover_cr"], ascending=[False, False])
+        watch = df[(df["priority_score"] >= 68.5) & (df["priority_score"] < 73.0) & (df["median_turnover_cr"] >= 3.0)].sort_values(
             ["priority_score", "median_turnover_cr"], ascending=[False, False]
         )
         cached_syms = set(fund_df["symbol"].astype(str)) if not fund_df.empty else set()
 
-        # Priority Section Header + Dedicated Priority Controls
         p_hdr, p_pick, p_chart, p_modal, p_sync = st.columns([2.3, 1.5, 0.9, 1.0, 1.1])
-        p_hdr.subheader(f"Priority Setups ({len(prio)})")
+        p_hdr.subheader(f"Primary Setups ({len(prio)})")
         if not prio.empty:
             prio_syms = prio["symbol"].tolist()
-            p_sel = p_pick.selectbox("Priority Stock", prio_syms, label_visibility="collapsed", key=f"p_pick_{cur_wk}")
+            p_sel = p_pick.selectbox("Primary Stock", prio_syms, label_visibility="collapsed", key=f"p_pick_{cur_wk}")
             if p_chart.button("Chart", use_container_width=True, key=f"p_chart_{cur_wk}"):
                 _jump_to_stock(p_sel)
             if p_modal.button("Scorecard", use_container_width=True, key=f"p_modal_{cur_wk}"):
@@ -599,17 +662,16 @@ def main() -> None:
             p_sync_lbl = f"Sync Priority ({len(missing_prio)})" if missing_prio else "Re-Sync Priority"
             if p_sync.button(p_sync_lbl, use_container_width=True, key=f"p_sync_{cur_wk}"):
                 batch = missing_prio[:40] if missing_prio else prio_syms[:40]
-                with st.spinner(f"Fetching Screener.in ratings for {len(batch)} Priority stocks..."):
+                with st.spinner(f"Fetching Screener.in ratings for {len(batch)} Primary stocks..."):
                     refresh_fundamentals_cache(batch, ttl_days=7, max_new_fetches=40, pause_sec=0.8)
                 st.cache_data.clear()
                 st.rerun()
 
         if prio.empty:
-            st.info("No stocks match the current filter in the Priority tier for this week.")
+            st.info("No stocks match the current filter in the Primary tier for this week.")
         else:
             _render_wrapped_table(prio)
 
-        # Secondary Watch Section Header + Dedicated On-Demand Secondary Controls
         w_hdr, w_pick, w_chart, w_modal, w_sync = st.columns([2.3, 1.5, 0.9, 1.0, 1.1])
         w_hdr.subheader(f"Secondary Watch ({len(watch)})")
         if not watch.empty:
@@ -663,31 +725,172 @@ def main() -> None:
             st.dataframe(pd.DataFrame([vars(e) for e in events[-15:]]), use_container_width=True, hide_index=True)
 
     elif page == "3. Watchlist & Position Manager":
-        st.subheader("Tracked Holdings & Watchlist Scenario Briefs")
-        if not briefs_df.empty:
-            st.dataframe(briefs_df, use_container_width=True, hide_index=True)
+        con = duckdb.connect(str(DB_FILE))
+        init_duckdb(con)
+        raw_hold = con.execute("SELECT * FROM watchlist_holdings ORDER BY symbol").fetchdf()
+        con.close()
 
-        st.markdown("#### Add / Update Watchlist Symbol")
-        with st.form("add_watch"):
-            symbols = sorted(scan_df["symbol"].unique().tolist())
-            sym_in = st.selectbox("Select NSE Symbol", [""] + symbols)
-            mode_in = st.selectbox("Policy Mode", ["TACTICAL", "LONG_TERM"])
-            in_pos = st.checkbox("Currently Holding Position", value=False)
-            entry_px = st.number_input("Entry Price (optional)", min_value=0.0, value=0.0)
-            notes_in = st.text_input("Notes")
-            if st.form_submit_button("Save to Watchlist") and sym_in:
-                match = scan_df[scan_df["symbol"] == sym_in]
-                isin_val = str(match.iloc[0]["isin"])
+        eval_df = _evaluate_holdings_live(raw_hold) if not raw_hold.empty else pd.DataFrame()
+        active_eval = eval_df[eval_df["status"] == "ACTIVE"].copy() if not eval_df.empty else pd.DataFrame()
+        exited_eval = eval_df[eval_df["status"] == "EXITED_WATCH"].copy() if not eval_df.empty else pd.DataFrame()
+
+        st.subheader(f"Active Holdings — Daily EOD Exit & Target Monitor ({len(active_eval)})")
+        if active_eval.empty:
+            st.info("No active holdings yet. Add a stock you hold below—its SL and Confluence T1/T2/T3 will auto-populate.")
+        else:
+            edit_cols = ["symbol", "policy_mode", "action", "urgency", "close", "entry_price", "pnl_pct", "stop_loss", "target_1", "target_2", "target_3", "rationale", "notes"]
+            edited_active = st.data_editor(
+                active_eval[edit_cols],
+                use_container_width=True,
+                hide_index=True,
+                disabled=["symbol", "action", "urgency", "close", "pnl_pct", "rationale"],
+                column_config={
+                    "symbol": st.column_config.TextColumn("Symbol"),
+                    "policy_mode": st.column_config.SelectboxColumn("Mode", options=["TACTICAL", "LONG_TERM"]),
+                    "action": st.column_config.TextColumn("Signal Status"),
+                    "urgency": st.column_config.TextColumn("Urgency"),
+                    "close": st.column_config.NumberColumn("Last Close", format="₹%.2f"),
+                    "entry_price": st.column_config.NumberColumn("Entry (₹)", format="₹%.2f"),
+                    "pnl_pct": st.column_config.NumberColumn("P&L %", format="%.1f%%"),
+                    "stop_loss": st.column_config.NumberColumn("Stop Loss (Editable)", format="₹%.2f"),
+                    "target_1": st.column_config.NumberColumn("Target 1 (Editable)", format="₹%.2f"),
+                    "target_2": st.column_config.NumberColumn("Target 2 (Editable)", format="₹%.2f"),
+                    "target_3": st.column_config.NumberColumn("Target 3 (Editable)", format="₹%.2f"),
+                    "rationale": st.column_config.TextColumn("Daily/Weekly Diagnostic", width="large"),
+                    "notes": st.column_config.TextColumn("Notes"),
+                },
+                key="active_holdings_editor",
+            )
+
+            b1, b2, b3, b4 = st.columns([1.3, 1.5, 1.3, 1.0])
+            if b1.button("Save Edited SL & Targets", use_container_width=True):
+                con = duckdb.connect(str(DB_FILE))
+                for _, er in edited_active.iterrows():
+                    con.execute(
+                        """
+                        UPDATE watchlist_holdings
+                        SET mode = ?, entry_price = ?, stop_loss = ?, target_1 = ?, target_2 = ?, target_3 = ?, notes = ?
+                        WHERE symbol = ?
+                        """,
+                        [
+                            str(er["policy_mode"]),
+                            float(er["entry_price"]) if pd.notna(er["entry_price"]) else None,
+                            float(er["stop_loss"]) if pd.notna(er["stop_loss"]) else None,
+                            float(er["target_1"]) if pd.notna(er["target_1"]) else None,
+                            float(er["target_2"]) if pd.notna(er["target_2"]) else None,
+                            float(er["target_3"]) if pd.notna(er["target_3"]) else None,
+                            str(er["notes"] or ""),
+                            str(er["symbol"]),
+                        ],
+                    )
+                con.close()
+                st.success("Saved manual SL and Target levels.")
+                st.rerun()
+
+            exit_sym = b2.selectbox("Select Holding to Exit", active_eval["symbol"].tolist(), label_visibility="collapsed", key="exit_sym_pick")
+            if b3.button("Mark Exited → Re-Entry Watch", use_container_width=True):
+                ex_row = active_eval[active_eval["symbol"] == exit_sym].iloc[0]
                 con = duckdb.connect(str(DB_FILE))
                 con.execute(
                     """
-                    INSERT OR REPLACE INTO watchlist_holdings (isin, symbol, mode, in_position, entry_price, notes)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    UPDATE watchlist_holdings
+                    SET in_position = FALSE, status = 'EXITED_WATCH', exit_date = ?, exit_price = ?
+                    WHERE symbol = ?
                     """,
-                    [isin_val, sym_in, mode_in, in_pos, entry_px if entry_px > 0 else None, notes_in],
+                    [str(dt.date.today()), float(ex_row["close"]), exit_sym],
                 )
                 con.close()
-                st.success(f"Saved {sym_in} ({isin_val}). Re-run `daily_scan` to refresh briefs.")
+                st.success(f"Moved {exit_sym} to Exited Re-Entry Watchlist at ₹{ex_row['close']:.2f}.")
+                st.rerun()
+
+            if b4.button("Open Chart", use_container_width=True, key="hold_chart_btn"):
+                _jump_to_stock(exit_sym)
+
+        st.divider()
+
+        st.subheader(f"Exited Stocks — Shakeout & Re-Entry Watchlist ({len(exited_eval)})")
+        if exited_eval.empty:
+            st.caption("Stocks you exit from Active Holdings move here automatically so EOD scans watch for re-entry triggers.")
+        else:
+            ex_cols = ["symbol", "action", "urgency", "close", "exit_price", "exit_date", "stop_loss", "target_1", "rationale", "notes"]
+            st.dataframe(exited_eval[ex_cols], use_container_width=True, hide_index=True)
+
+            r1, r2, r3, r4 = st.columns([1.6, 1.1, 1.3, 1.0])
+            re_sym = r1.selectbox("Select Exited Stock", exited_eval["symbol"].tolist(), label_visibility="collapsed", key="re_sym_pick")
+            re_px = r2.number_input("Re-Entry Price", min_value=0.0, value=float(exited_eval[exited_eval["symbol"] == re_sym].iloc[0]["close"]), label_visibility="collapsed")
+            if r3.button("Re-Enter → Active Holdings", use_container_width=True):
+                con = duckdb.connect(str(DB_FILE))
+                con.execute(
+                    """
+                    UPDATE watchlist_holdings
+                    SET in_position = TRUE, status = 'ACTIVE', entry_price = ?, stop_loss = NULL, target_1 = NULL, target_2 = NULL, target_3 = NULL
+                    WHERE symbol = ?
+                    """,
+                    [float(re_px), re_sym],
+                )
+                con.close()
+                st.success(f"Re-entered {re_sym} at ₹{re_px:.2f} with fresh auto SL & Confluence Targets.")
+                st.rerun()
+            if r4.button("Remove", use_container_width=True):
+                con = duckdb.connect(str(DB_FILE))
+                con.execute("DELETE FROM watchlist_holdings WHERE symbol = ?", [re_sym])
+                con.close()
+                st.rerun()
+
+        st.divider()
+
+        st.markdown("#### Add Stock to Active Holdings or Re-Entry Watchlist")
+        symbols = sorted(scan_df["symbol"].unique().tolist())
+        sym_in = st.selectbox("Select NSE Symbol", symbols, key="add_hold_sym")
+        meta_row = scan_df[scan_df["symbol"] == sym_in].iloc[0]
+
+        def_close = float(meta_row["close"])
+        def_sl = float(meta_row["suggested_sl"]) if ("suggested_sl" in meta_row.index and pd.notna(meta_row["suggested_sl"])) else round(def_close * 0.94, 2)
+        def_t1 = float(meta_row["suggested_t1"]) if ("suggested_t1" in meta_row.index and pd.notna(meta_row["suggested_t1"])) else round(def_close * 1.08, 2)
+        def_t2 = float(meta_row["suggested_t2"]) if ("suggested_t2" in meta_row.index and pd.notna(meta_row["suggested_t2"])) else round(def_close * 1.16, 2)
+        def_t3 = float(meta_row["suggested_t3"]) if ("suggested_t3" in meta_row.index and pd.notna(meta_row["suggested_t3"])) else round(def_close * 1.25, 2)
+
+        with st.form("add_watch_form"):
+            c_a, c_b, c_c = st.columns(3)
+            list_choice = c_a.selectbox("List", ["ACTIVE (Holding)", "EXITED_WATCH (Re-Entry Radar)"])
+            mode_in = c_b.selectbox("Policy Mode", ["TACTICAL", "LONG_TERM"])
+            entry_px = c_c.number_input("Entry / Reference Price (₹)", min_value=0.0, value=def_close)
+
+            c_s, c_t1, c_t2, c_t3 = st.columns(4)
+            sl_in = c_s.number_input("Stop Loss (Auto/Manual ₹)", min_value=0.0, value=def_sl)
+            t1_in = c_t1.number_input("Target 1 — Confluence (₹)", min_value=0.0, value=def_t1)
+            t2_in = c_t2.number_input("Target 2 (₹)", min_value=0.0, value=def_t2)
+            t3_in = c_t3.number_input("Target 3 (₹)", min_value=0.0, value=def_t3)
+            notes_in = st.text_input("Setup / Exit Notes")
+
+            if st.form_submit_button("Save Stock & Levels"):
+                is_act = list_choice.startswith("ACTIVE")
+                con = duckdb.connect(str(DB_FILE))
+                con.execute(
+                    """
+                    INSERT OR REPLACE INTO watchlist_holdings (
+                        isin, symbol, mode, in_position, entry_price,
+                        stop_loss, target_1, target_2, target_3, status, notes
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        str(meta_row["isin"]),
+                        sym_in,
+                        mode_in,
+                        is_act,
+                        float(entry_px) if entry_px > 0 else None,
+                        float(sl_in) if sl_in > 0 else None,
+                        float(t1_in) if t1_in > 0 else None,
+                        float(t2_in) if t2_in > 0 else None,
+                        float(t3_in) if t3_in > 0 else None,
+                        "ACTIVE" if is_act else "EXITED_WATCH",
+                        notes_in,
+                    ],
+                )
+                con.close()
+                st.success(f"Saved {sym_in} with SL ₹{sl_in:.2f} and Targets ₹{t1_in:.2f} / ₹{t2_in:.2f} / ₹{t3_in:.2f}.")
+                st.rerun()
 
     elif page == "4. Empirical Research Lab":
         st.subheader("Phase C Full-Universe NSE Empirical Validation Summary")
@@ -701,7 +904,7 @@ def main() -> None:
         latest_px = scan_df.set_index("isin")["close"].to_dict()
 
         if not hist_df.empty:
-            st.markdown("#### Weekly Scan Archive (`scan_history`, Score >= 55)")
+            st.markdown("#### Weekly Scan Archive (`scan_history`, Score >= 68.5)")
             h_view = hist_df.copy()
             h_view["current_close"] = h_view["isin"].map(latest_px)
             h_view["return_since_pct"] = ((h_view["current_close"] - h_view["close"]) / h_view["close"] * 100.0).round(2)
