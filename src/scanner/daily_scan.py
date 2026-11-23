@@ -137,8 +137,8 @@ def compute_granular_score(
         p3_trig = 13.0
         setup_label = sorted(ev_types & CANDLE_SET)[0]
     elif has_cnd:
-        p3_trig = 9.5
-        setup_label = sorted(ev_types & CANDLE_SET)[0]
+        # Filter out mid-air candles not touching EMA/Pivot/Fib/Zone support
+        return 0.0, "NONE"
     elif recent_gc:
         p3_trig = 11.5
         setup_label = sorted(ev_types & GOLDEN_CROSS_SET)[0] if (ev_types & GOLDEN_CROSS_SET) else "EMA_GOLDEN_CROSS"
@@ -198,7 +198,8 @@ def compute_granular_score(
     ef_zero = bool(row.get("ef_10_zero_cross", False))
     p5_ef = (3.0 if ef_bull else 0.0) + (2.0 if ef_zero else 0.0)
 
-    total = round(min(100.0, p1_st + p2_ema + p3_struct + p4_hm + p5_ef), 1)
+    harmony = 2.0 if (st_reg == "Buy/Buy" and w_bull and pd.notna(w_rsi9) and w_rsi9 < 75.0 and pd.notna(e50) and pd.notna(e200) and c > e50 > e200) else 0.0
+    total = round(min(100.0, p1_st + p2_ema + p3_struct + p4_hm + p5_ef + harmony), 1)
     return total, setup_label
 
 
