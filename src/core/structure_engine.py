@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
@@ -8,6 +8,8 @@ import pandas as pd
 
 from src.core.indicators import (
     compute_custom_supertrend,
+    compute_ehlers_fisher,
+    compute_hilega_milega,
     pine_atr,
     pine_ema,
     pine_rsi,
@@ -50,7 +52,6 @@ def _period_key(dates: pd.Series, freq: str, hy_convention: str = "FY_APR_SEP") 
         return y.astype(str) + "-" + m.astype(str).str.zfill(2)
     if freq == "HY":
         if hy_convention == "FY_APR_SEP":
-            # Apr-Sep = H1 of FY(y+1), Oct-Mar = H2 of FY(y+1 if m>=10 else y)
             fy = np.where(m >= 4, y + 1, y)
             half = np.where((m >= 4) & (m <= 9), "H1", "H2")
             return pd.Series(fy, index=dates.index).astype(str) + "-" + pd.Series(half, index=dates.index)
@@ -65,11 +66,6 @@ def compute_prior_period_pivots(
     as_of_date: pd.Timestamp | None = None,
     hy_convention: str = "FY_APR_SEP",
 ) -> dict[str, pd.DataFrame]:
-    """
-    Computes strictly prior-completed-period Standard and Fibonacci Pivots from daily OHLC.
-    Zero lookahead: pivots for period k are derived strictly from period k-1 completed OHLC,
-    and first_knowable_date is the first trading date of period k.
-    """
     df = daily_df.copy()
     df["trade_date"] = pd.to_datetime(df["trade_date"])
     if df["trade_date"].dt.tz is not None:
@@ -96,7 +92,6 @@ def compute_prior_period_pivots(
             )
             .reset_index()
         )
-        # Shift by 1 so each active period strictly uses the PREVIOUS completed period
         prev_h = agg["period_high"].shift(1)
         prev_l = agg["period_low"].shift(1)
         prev_c = agg["period_close"].shift(1)
@@ -126,6 +121,53 @@ def compute_prior_period_pivots(
     return tables
 
 
+def _attach_daily_and_monthly_hm(
+    wk_df: pd.DataFrame,
+    daily_df: pd.DataFrame,
+    price_mode: str = "split_only",
+    as_of_date: pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    df = daily_df.copy()
+    df["trade_date"] = pd.to_datetime(df["trade_date"])
+    if df["trade_date"].dt.tz is not None:
+        df["trade_date"] = df["trade_date"].dt.tz_localize(None)
+    if as_of_date is not None:
+        df = df[df["trade_date"] <= pd.to_datetime(as_of_date)].copy()
+    df = df.sort_values("trade_date").reset_index(drop=True)
+    if df.empty:
+        return wk_df
+
+    _, _, _, c_col = _resolve_ohlc_columns(df, price_mode)
+
+    # Daily HM mapped by week_end (latest trading day in each week, zero lookahead)
+    d_hm = compute_hilega_milega(df[c_col].to_numpy(dtype=np.float64)).add_prefix("d_")
+    d_hm["trade_date"] = df["trade_date"]
+    d_hm_cols = [
+        "d_hm_rsi9", "d_hm_ema5", "d_hm_wma21",
+        "d_hm_bull_zone", "d_hm_early_white", "d_hm_bear_caution", "d_hm_bear_confirm",
+    ]
+    out = wk_df.merge(d_hm[["trade_date"] + d_hm_cols], left_on="week_end", right_on="trade_date", how="left")
+    out = out.drop(columns=["trade_date"])
+
+    # Monthly HM mapped from strictly prior completed month (zero lookahead)
+    df["m_key"] = df["trade_date"].dt.to_period("M").astype(str)
+    m_agg = df.groupby("m_key", sort=True)[c_col].last().reset_index()
+    m_hm = compute_hilega_milega(m_agg[c_col].to_numpy(dtype=np.float64)).add_prefix("m_")
+    m_hm["m_key"] = m_agg["m_key"]
+    # Shift by 1 month so active month bars only see prior completed month HM
+    for col in ["m_hm_rsi9", "m_hm_bull_zone", "m_hm_early_white", "m_hm_ob_75", "m_hm_ob_83"]:
+        m_hm[col] = m_hm[col].shift(1)
+    out["_m_key"] = pd.to_datetime(out["actual_first_trade_date"]).dt.to_period("M").astype(str)
+    out = out.merge(
+        m_hm[["m_key", "m_hm_rsi9", "m_hm_bull_zone", "m_hm_early_white", "m_hm_ob_75", "m_hm_ob_83"]],
+        left_on="_m_key",
+        right_on="m_key",
+        how="left",
+    )
+    out = out.drop(columns=["_m_key", "m_key"])
+    return out
+
+
 def build_market_structure(
     daily_df: pd.DataFrame,
     price_mode: str = "split_only",
@@ -133,10 +175,6 @@ def build_market_structure(
     hy_convention: str = "FY_APR_SEP",
     ema_lengths: list[int] | None = None,
 ) -> pd.DataFrame:
-    """
-    Builds the complete weekly Market Structure DataFrame preserving exact Milestone 1B
-    SuperTrend/RSI/EMA math and attaching prior-period Y/HY/Q/M Standard & Fibonacci Pivots.
-    """
     ema_lengths = ema_lengths or [20, 50, 63, 100, 200]
     wk = build_weekly_candles(daily_df, price_mode=price_mode, as_of_date=as_of_date)
     if wk.empty:
@@ -149,6 +187,8 @@ def build_market_structure(
     st7 = compute_custom_supertrend(h, l, c, length=7, factor=3.0)
     st10 = compute_custom_supertrend(h, l, c, length=10, factor=3.0)
     atr_14 = pine_atr(h, l, c, 14)
+    w_hm = compute_hilega_milega(c)
+    w_ef = compute_ehlers_fisher(h, l, length=10)
 
     extra: dict[str, Any] = {"atr_14": atr_14}
     for rlen in [7, 14, 21, 28]:
@@ -160,7 +200,6 @@ def build_market_structure(
         extra[f"W_EMA_{elen}_ready"] = ~np.isnan(vals)
         extra[f"W_EMA_{elen}_slope"] = np.diff(vals, prepend=np.nan)
 
-    # SuperTrend regime classification
     st7_t = st7["st_7_trend"].to_numpy()
     st10_t = st10["st_10_trend"].to_numpy()
     extra["st_regime"] = np.where(
@@ -173,13 +212,21 @@ def build_market_structure(
         ),
     )
 
-    out = pd.concat([wk.reset_index(drop=True), st7, st10, pd.DataFrame(extra)], axis=1)
+    out = pd.concat([wk.reset_index(drop=True), st7, st10, w_hm, w_ef, pd.DataFrame(extra)], axis=1)
 
-    # Bearish/Bullish EMA 20/50 state
     if "W_EMA_20" in out.columns and "W_EMA_50" in out.columns:
         out["w_ema_20_above_50"] = out["W_EMA_20"] > out["W_EMA_50"]
 
-    # Attach prior-period pivots keyed on each bar's actual_first_trade_date period (zero lookahead)
+    # Track 50/100/200 EMA crossover states & bars since golden cross
+    for fast_e, slow_e in [(50, 100), (50, 200), (100, 200)]:
+        fc, sc = f"W_EMA_{fast_e}", f"W_EMA_{slow_e}"
+        if fc in out.columns and sc in out.columns:
+            above = out[fc] > out[sc]
+            prev_above = above.shift(1, fill_value=False)
+            out[f"ema_{fast_e}_gt_{slow_e}"] = above
+            out[f"ema_{fast_e}_{slow_e}_bull_cross"] = above & (~prev_above)
+            out[f"ema_{fast_e}_{slow_e}_bear_cross"] = (~above) & prev_above
+
     piv_tables = compute_prior_period_pivots(
         daily_df, price_mode=price_mode, as_of_date=as_of_date, hy_convention=hy_convention
     )
@@ -190,6 +237,7 @@ def build_market_structure(
         )
         out = out.drop(columns=["_tmp_pkey", "period_key"])
 
+    out = _attach_daily_and_monthly_hm(out, daily_df, price_mode=price_mode, as_of_date=as_of_date)
     return out
 
 
@@ -199,7 +247,6 @@ def extract_bar_levels(
     levels: list[StructuralLevel] = []
     bar_date = str(pd.Timestamp(row["week_end"]).date())
 
-    # Family 1: Moving Averages
     for elen in [20, 50, 63, 100, 200]:
         col = f"W_EMA_{elen}"
         if col in row.index and pd.notna(row[col]):
@@ -207,7 +254,6 @@ def extract_bar_levels(
                 StructuralLevel(col, "MOVING_AVG", "W", float(row[col]), bar_date, False)
             )
 
-    # Family 2: SuperTrends
     for slen in [7, 10]:
         col = f"st_{slen}_line"
         if col in row.index and pd.notna(row[col]):
@@ -215,7 +261,6 @@ def extract_bar_levels(
                 StructuralLevel(f"ST_{slen}_3", "SUPERTREND", "W", float(row[col]), bar_date, False)
             )
 
-    # Family 3: Static Period Pivots (Y, HY, Q, M)
     for freq in ["Y", "HY", "Q", "M"]:
         fk_col = f"{freq}_first_knowable_date"
         fk_dt = str(pd.Timestamp(row[fk_col]).date()) if fk_col in row.index and pd.notna(row[fk_col]) else bar_date
@@ -226,7 +271,6 @@ def extract_bar_levels(
                     StructuralLevel(col, "PERIOD_PIVOT", freq, float(row[col]), fk_dt, True)
                 )
 
-    # Family 4: Active / Candidate / Flipped RSI Zones
     for z in active_zones:
         if z.state in ("ACTIVE", "BROKEN_CANDIDATE_FLIP", "CONFIRMED_FLIPPED"):
             levels.append(
@@ -247,10 +291,6 @@ def build_obstacle_ladder(
     active_zones: list[Any],
     merge_band_atr: float = 0.35,
 ) -> dict[str, Any]:
-    """
-    Clusters orthogonal support/resistance levels around current close and returns
-    nearest_support_1/2, nearest_resistance_1/2, and ATR headroom.
-    """
     close = float(row["close"])
     atr = float(row["atr_14"]) if pd.notna(row.get("atr_14")) and row["atr_14"] > 0 else max(close * 0.03, 1e-6)
     band = merge_band_atr * atr
@@ -311,10 +351,24 @@ def build_obstacle_ladder(
     s2 = sup_clusters[1] if len(sup_clusters) >= 2 else None
     r1 = res_clusters[0] if len(res_clusters) >= 1 else None
     r2 = res_clusters[1] if len(res_clusters) >= 2 else None
+    r3 = res_clusters[2] if len(res_clusters) >= 3 else None
 
     downside = (close - s1.cluster_low) if s1 else np.nan
     upside = (r1.cluster_low - close) if r1 else np.nan
     rr_ratio = round(upside / downside, 2) if (pd.notna(downside) and downside > 0 and pd.notna(upside) and upside > 0) else np.nan
+
+    # Practical SL and T1/T2/T3: T1 uses lower edge of first resistance cluster (especially when 2+ barriers converge)
+    bar_low = float(row["low"])
+    sl_px = round(min(bar_low, s1.cluster_low) - 0.15 * atr, 2) if s1 else round(bar_low - 0.25 * atr, 2)
+    t1_px = round(r1.cluster_low, 2) if r1 else round(close + 1.5 * atr, 2)
+    t2_px = round(r2.cluster_low, 2) if r2 else round(t1_px + 1.5 * atr, 2)
+    t3_px = round(r3.cluster_low, 2) if r3 else round(t2_px + 1.5 * atr, 2)
+
+    t1_note = (
+        f"{'+'.join(r1.level_ids[:2])} @ {r1.cluster_low:.2f}"
+        if r1 and len(r1.level_ids) >= 2
+        else (f"{r1.level_ids[0]} @ {r1.cluster_low:.2f}" if r1 else f"1.5 ATR @ {t1_px:.2f}")
+    )
 
     return {
         "close": close,
@@ -323,7 +377,13 @@ def build_obstacle_ladder(
         "nearest_support_2": s2,
         "nearest_resistance_1": r1,
         "nearest_resistance_2": r2,
+        "nearest_resistance_3": r3,
         "upside_headroom_atr": round(upside / atr, 2) if pd.notna(upside) else np.nan,
         "downside_stop_atr": round(downside / atr, 2) if pd.notna(downside) else np.nan,
         "indicative_rr": rr_ratio,
+        "suggested_sl": sl_px,
+        "suggested_t1": t1_px,
+        "suggested_t2": t2_px,
+        "suggested_t3": t3_px,
+        "t1_rationale": t1_note,
     }

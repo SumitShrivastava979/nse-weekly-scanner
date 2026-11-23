@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
@@ -12,7 +12,7 @@ from src.core.zone_registry import ZoneRecord
 
 @dataclass
 class EventRecord:
-    event_id: str                # isin|week_start|event_type|target_id
+    event_id: str
     isin: str
     symbol: str
     week_start: str
@@ -20,12 +20,12 @@ class EventRecord:
     is_confirmed: bool
     event_type: str
     direction: str               # BULLISH | BEARISH | NEUTRAL_WARNING
-    target_id: str               # zone_id or level_id or PATTERN
-    zone_signature: str          # Groups coincident multi-RSI zones for clean display
+    target_id: str
+    zone_signature: str
     close: float
     st_regime: str
-    tier_tag: str                # TIER_1_ALIGNED | TIER_2_COUNTERTREND | RISK_EVENT
-    overhead_tight_flag: bool    # True if nearest resistance < countertrend_overhead_guard ATR
+    tier_tag: str
+    overhead_tight_flag: bool
     rationale: str
 
 
@@ -235,7 +235,7 @@ def detect_events(
                         )
                     )
 
-        # 2. STRUCTURAL FLOOR EVENTS
+        # 2. STRUCTURAL FLOOR & EMA CROSSOVER EVENTS
         for lvl_col in ["Y_P", "W_EMA_100", "W_EMA_200", "st_10_line"]:
             if lvl_col not in row.index or pd.isna(row[lvl_col]) or pd.isna(prev[lvl_col]):
                 continue
@@ -251,6 +251,44 @@ def detect_events(
                         f"Opened ({o:.2f}) and closed red ({c:.2f}) below {lvl_col} ({lvl_val:.2f}); next support: {ns_txt}.",
                     )
                 )
+
+        for fast_e, slow_e in [(50, 100), (50, 200), (100, 200)]:
+            b_col = f"ema_{fast_e}_{slow_e}_bull_cross"
+            r_col = f"ema_{fast_e}_{slow_e}_bear_cross"
+            if b_col in row.index and bool(row[b_col]):
+                _emit(
+                    _make_event(
+                        isin, symbol, wk_start, know_dt, is_conf,
+                        f"EMA_{fast_e}_{slow_e}_BULL", "BULLISH", f"EMA_{fast_e}_{slow_e}", f"EMA_{fast_e}_{slow_e}", c, st_reg, regime_tier, tight_overhead,
+                        f"Weekly EMA {fast_e} crossed above EMA {slow_e} (Golden Cross).",
+                    )
+                )
+            if r_col in row.index and bool(row[r_col]):
+                _emit(
+                    _make_event(
+                        isin, symbol, wk_start, know_dt, is_conf,
+                        f"EMA_{fast_e}_{slow_e}_BEAR", "BEARISH", f"EMA_{fast_e}_{slow_e}", f"EMA_{fast_e}_{slow_e}", c, st_reg, "RISK_EVENT", tight_overhead,
+                        f"Weekly EMA {fast_e} crossed below EMA {slow_e} (Bearish Death Cross).",
+                    )
+                )
+
+        # Hilega-Milega Weekly Bearish & Early Reversal Signals
+        if bool(row.get("hm_bear_confirm", False)):
+            _emit(
+                _make_event(
+                    isin, symbol, wk_start, know_dt, is_conf,
+                    "HM_BEAR_EXIT", "BEARISH", "HM_W", "HM_W", c, st_reg, "RISK_EVENT", tight_overhead,
+                    f"Weekly HM EMA(5) crossed below WMA(21) into red zone (RSI9={row.get('hm_rsi9', 0):.1f}).",
+                )
+            )
+        elif bool(row.get("hm_bear_caution", False)):
+            _emit(
+                _make_event(
+                    isin, symbol, wk_start, know_dt, is_conf,
+                    "HM_BEAR_CAUTION", "NEUTRAL_WARNING", "HM_W", "HM_W", c, st_reg, "RISK_EVENT", tight_overhead,
+                    f"Weekly HM momentum fading out of green zone (RSI9={row.get('hm_rsi9', 0):.1f}).",
+                )
+            )
 
         ema200 = row.get("W_EMA_200", np.nan)
         active_dzs = [z for z in zones_now if z.origin_type == "RSI_DEMAND" and z.state in ("ACTIVE", "FORMING")]
@@ -271,8 +309,10 @@ def detect_events(
             if not (near_ema200 or holding_dz):
                 base_hold_count = 0
 
-        # 3. CANDLESTICK & SUPERTREND BOUNCE DETECTORS
+        # 3. BULLISH & BEARISH CANDLESTICK DETECTORS
         prev_bear = pc < po
+        prev_bull = pc > po
+
         if prev_bear and is_bull and o <= pc and c > po and body >= prev_body:
             _emit(
                 _make_event(
@@ -287,6 +327,15 @@ def detect_events(
                     isin, symbol, wk_start, know_dt, is_conf,
                     "NEAR_ENGULF", "BULLISH", "CANDLE", "CANDLE", c, st_reg, regime_tier, tight_overhead,
                     f"Near-bullish engulfing (gap within {near_eng_atr} ATR) in {st_reg} regime.",
+                )
+            )
+
+        if prev_bull and is_bear and o >= pc and c < po and body >= prev_body:
+            _emit(
+                _make_event(
+                    isin, symbol, wk_start, know_dt, is_conf,
+                    "BEARISH_ENGULF", "BEARISH", "CANDLE", "CANDLE", c, st_reg, "RISK_EVENT", tight_overhead,
+                    f"Bearish engulfing ({o:.2f}->{c:.2f}) warning.",
                 )
             )
 
@@ -315,6 +364,15 @@ def detect_events(
                     isin, symbol, wk_start, know_dt, is_conf,
                     "HAMMER_REJECT", "BULLISH", "CANDLE", "CANDLE", c, st_reg, regime_tier, tight_overhead,
                     f"Hammer / bullish rejection wick closing at {c:.2f} in {st_reg} regime.",
+                )
+            )
+
+        if upper_wick >= 2.0 * max(body, 0.05 * rng) and lower_wick <= 0.25 * rng and close_pos <= 0.35:
+            _emit(
+                _make_event(
+                    isin, symbol, wk_start, know_dt, is_conf,
+                    "SHOOTING_STAR", "BEARISH", "CANDLE", "CANDLE", c, st_reg, "RISK_EVENT", tight_overhead,
+                    f"Shooting star upper-wick rejection at {h:.2f} closing at {c:.2f}.",
                 )
             )
 

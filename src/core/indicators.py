@@ -205,3 +205,84 @@ def enrich_weekly_indicators(weekly_df: pd.DataFrame) -> pd.DataFrame:
         ema_cols[f"w_ema_{length}_ready"] = ~np.isnan(vals)
 
     return pd.concat([df, st7, st10, rsi_sd, pd.DataFrame(ema_cols)], axis=1)
+
+
+def pine_wma(values: np.ndarray, length: int) -> np.ndarray:
+    arr = np.asarray(values, dtype=np.float64)
+    n = len(arr)
+    out = np.full(n, np.nan, dtype=np.float64)
+    if n < length or length <= 0:
+        return out
+    weights = np.arange(1, length + 1, dtype=np.float64)
+    w_sum = weights.sum()
+    for i in range(length - 1, n):
+        window = arr[i - length + 1 : i + 1]
+        if np.isnan(window).any():
+            continue
+        out[i] = np.dot(window, weights) / w_sum
+    return out
+
+
+def compute_hilega_milega(close: np.ndarray) -> pd.DataFrame:
+    c = np.asarray(close, dtype=np.float64)
+    rsi9 = pine_rsi(c, 9)
+    ema5 = pine_ema(rsi9, 5)
+    wma21 = pine_wma(rsi9, 21)
+
+    prev_rsi9 = np.roll(rsi9, 1)
+    prev_ema5 = np.roll(ema5, 1)
+    prev_wma21 = np.roll(wma21, 1)
+    prev_rsi9[0] = np.nan
+    prev_ema5[0] = np.nan
+    prev_wma21[0] = np.nan
+
+    bull_zone = (rsi9 > 50.0) & (ema5 > wma21)
+    early_white_exit = (rsi9 < 50.0) & (ema5 > rsi9) & (ema5 > prev_ema5)
+    bull_cross = (ema5 > wma21) & (prev_ema5 <= prev_wma21)
+    bear_caution = ((rsi9 < 50.0) & (prev_rsi9 >= 50.0)) | ((rsi9 < ema5) & (prev_rsi9 >= prev_ema5) & (rsi9 > 50.0))
+    bear_confirm = (ema5 < wma21) & (prev_ema5 >= prev_wma21)
+
+    return pd.DataFrame(
+        {
+            "hm_rsi9": rsi9,
+            "hm_ema5": ema5,
+            "hm_wma21": wma21,
+            "hm_bull_zone": bull_zone,
+            "hm_early_white": early_white_exit,
+            "hm_bull_cross": bull_cross,
+            "hm_bear_caution": bear_caution,
+            "hm_bear_confirm": bear_confirm,
+            "hm_ob_75": rsi9 >= 75.0,
+            "hm_ob_83": rsi9 >= 83.0,
+            "hm_os_24": rsi9 <= 24.0,
+            "hm_os_18": rsi9 <= 18.0,
+        }
+    )
+
+
+def compute_ehlers_fisher(high: np.ndarray, low: np.ndarray, length: int = 10) -> pd.DataFrame:
+    hl2 = (np.asarray(high, dtype=np.float64) + np.asarray(low, dtype=np.float64)) / 2.0
+    n = len(hl2)
+    fisher = np.full(n, np.nan, dtype=np.float64)
+    val1 = 0.0
+    fish1 = 0.0
+    for i in range(length - 1, n):
+        win = hl2[i - length + 1 : i + 1]
+        hi = np.nanmax(win)
+        lo = np.nanmin(win)
+        raw = 0.0 if hi == lo else 0.66 * ((hl2[i] - lo) / (hi - lo) - 0.5) + 0.67 * val1
+        raw = max(min(raw, 0.999), -0.999)
+        fish = 0.5 * np.log((1.0 + raw) / (1.0 - raw)) + 0.5 * fish1
+        fisher[i] = fish
+        val1 = raw
+        fish1 = fish
+    trigger = np.roll(fisher, 1)
+    trigger[0] = np.nan
+    return pd.DataFrame(
+        {
+            "ef_10": fisher,
+            "ef_10_sig": trigger,
+            "ef_10_bull": fisher > trigger,
+            "ef_10_zero_cross": (fisher > trigger) & (trigger < 0.0),
+        }
+    )

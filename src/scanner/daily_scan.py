@@ -71,8 +71,23 @@ def compute_granular_score(
     if st_reg != "Buy/Buy" and not is_post_downtrend_rev and not (st_reg == "Buy/Sell" and recent_gc and (has_cnd or has_ret)):
         return 0.0, "NONE"
 
-    # Gate 2: Reject standalone retests without a candle, breakout, shakeout, base, or golden cross
-    if not (has_shk or has_brk or has_base or has_cnd or recent_gc):
+    # Gate 2: Require decisive trigger (reject standalone retests & mid-air candles)
+    if not (has_shk or has_brk or has_base or recent_gc or (has_cnd and (has_ret or at_major_support or near_any_ema))):
+        return 0.0, "NONE"
+
+    # Gate 3: Active Weekly HM support & not overextended (>= 76)
+    w_rsi9 = row.get("hm_rsi9", np.nan)
+    w_bull = bool(row.get("hm_bull_zone", False))
+    w_white = bool(row.get("hm_early_white", False))
+    w_cross = bool(row.get("hm_bull_cross", False))
+    if pd.isna(w_rsi9) or w_rsi9 >= 76.0 or not (w_bull or w_white or w_cross):
+        return 0.0, "NONE"
+
+    # Gate 4: Minimum overhead room (avoid buying directly into an immediate resistance ceiling)
+    rr = ladder.get("indicative_rr", np.nan)
+    up_atr = ladder.get("upside_headroom_atr", np.nan)
+    has_room = (pd.notna(rr) and rr >= 0.45) or (pd.notna(up_atr) and up_atr >= 0.65)
+    if not has_room and not (has_shk or has_brk):
         return 0.0, "NONE"
 
     # --- PILLAR 1: SuperTrend Regime (24 pts) ---
@@ -136,15 +151,10 @@ def compute_granular_score(
     elif has_cnd and (at_major_support or near_any_ema):
         p3_trig = 13.0
         setup_label = sorted(ev_types & CANDLE_SET)[0]
-    elif has_cnd:
-        # Filter out mid-air candles not touching EMA/Pivot/Fib/Zone support
-        return 0.0, "NONE"
     elif recent_gc:
         p3_trig = 11.5
         setup_label = sorted(ev_types & GOLDEN_CROSS_SET)[0] if (ev_types & GOLDEN_CROSS_SET) else "EMA_GOLDEN_CROSS"
 
-    rr = ladder.get("indicative_rr", np.nan)
-    up_atr = ladder.get("upside_headroom_atr", np.nan)
     p3_room = 1.5
     if pd.notna(rr) and rr >= 1.8:
         p3_room = 7.0
@@ -157,23 +167,7 @@ def compute_granular_score(
     p3_struct = min(28.0, p3_trig + p3_room + p3_deliv)
 
     # --- PILLAR 4: Hilega-Milega Multi-TF (25 pts: Weekly 16 + Monthly 5 + Daily 4) ---
-    w_rsi9 = row.get("hm_rsi9", np.nan)
-    w_bull = bool(row.get("hm_bull_zone", False))
-    w_white = bool(row.get("hm_early_white", False))
-    w_cross = bool(row.get("hm_bull_cross", False))
-
-    p4_w = 0.0
-    if pd.notna(w_rsi9):
-        if w_rsi9 >= 83.0:
-            p4_w = 2.0
-        elif w_rsi9 >= 75.0:
-            p4_w = 9.0 if w_bull else 6.0
-        elif w_bull:
-            p4_w = 16.0
-        elif w_rsi9 > 50.0:
-            p4_w = 13.0
-        elif w_cross or w_white:
-            p4_w = 11.0
+    p4_w = 16.0 if w_bull else (12.0 if (w_cross or w_white) else 0.0)
 
     m_rsi9 = row.get("m_hm_rsi9", np.nan)
     m_bull = bool(row.get("m_hm_bull_zone", False))
@@ -198,7 +192,7 @@ def compute_granular_score(
     ef_zero = bool(row.get("ef_10_zero_cross", False))
     p5_ef = (3.0 if ef_bull else 0.0) + (2.0 if ef_zero else 0.0)
 
-    harmony = 2.0 if (st_reg == "Buy/Buy" and w_bull and pd.notna(w_rsi9) and w_rsi9 < 75.0 and pd.notna(e50) and pd.notna(e200) and c > e50 > e200) else 0.0
+    harmony = 2.0 if (st_reg == "Buy/Buy" and w_bull and pd.notna(e50) and pd.notna(e200) and c > e50 > e200) else 0.0
     total = round(min(100.0, p1_st + p2_ema + p3_struct + p4_hm + p5_ef + harmony), 1)
     return total, setup_label
 
@@ -299,7 +293,7 @@ def _score_symbol(args: tuple[str, dict[str, Any], dict[str, Any], dict[str, Any
             "bucket": (
                 "CONFIRMED_PRIORITY" if (score >= 73.0 and is_conf)
                 else ("DEVELOPING_PRIORITY" if (score >= 73.0 and not is_conf)
-                else ("WATCH_CANDIDATE" if score >= 66.0 else "NONE"))
+                else ("WATCH_CANDIDATE" if score >= 68.5 else "NONE"))
             ),
         }
         return {"scan_row": row_out, "brief": brief}
@@ -454,7 +448,7 @@ def run_full_scan() -> pd.DataFrame:
             rsi_14, st_regime, setup_label, priority_score, events_str,
             obstacle_above, floor_below, indicative_rr, bucket
         FROM scan_df
-        WHERE priority_score >= 66.0
+        WHERE priority_score >= 68.5
         """
     )
     if not briefs_df.empty:
@@ -463,7 +457,7 @@ def run_full_scan() -> pd.DataFrame:
 
     trad_prio = scan_df[(scan_df["is_tradable"]) & (scan_df["priority_score"] >= 76.0)]
     trad_watch = scan_df[(scan_df["is_tradable"]) & (scan_df["priority_score"] >= 60.0) & (scan_df["priority_score"] < 76.0)]
-    print(f"\nScan Complete | Total Scanned: {len(scan_df)} | Primary (>=73): {len(trad_prio)} | Secondary Watch (66-72): {len(trad_watch)}")
+    print(f"\nScan Complete | Total Scanned: {len(scan_df)} | Primary (>=73): {len(trad_prio)} | Secondary Watch (68.5-72.9): {len(trad_watch)}")
     if not trad_prio.empty:
         cols = ["symbol", "close", "setup_label", "priority_score", "hm_rsi9", "median_turnover_cr", "obstacle_above"]
         print("\n--- Top 20 Primary Setups (>= 76) ---")

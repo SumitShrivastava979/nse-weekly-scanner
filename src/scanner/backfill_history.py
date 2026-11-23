@@ -89,7 +89,7 @@ def _backfill_symbol(args: tuple[str, dict[str, Any], dict[str, Any], str]) -> l
                 ladder = {"indicative_rr": np.nan, "upside_headroom_atr": np.nan, "nearest_resistance_1": None, "nearest_support_1": None}
 
             score, setup_label = compute_granular_score(struct, i, ev_types, ladder, deliv)
-            if score < 66.0:
+            if score < 68.5:
                 continue
 
             r1 = ladder.get("nearest_resistance_1")
