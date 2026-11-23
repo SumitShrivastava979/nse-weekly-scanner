@@ -1,9 +1,10 @@
 ﻿from __future__ import annotations
 
+import difflib
 import json
+import sys
 import urllib.request
 import zipfile
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -21,7 +22,6 @@ from src.core.zone_registry import build_zone_history
 from src.scanner.event_engine import detect_events
 from src.scanner.position_manager import HoldingProfile, evaluate_position_and_brief
 
-ROOT = Path(__file__).resolve().parents[2]
 DB_FILE = ROOT / "data" / "scanner_state.duckdb"
 DAILY_DIR = ROOT / "data" / "parquet" / "daily_by_isin"
 EVENTS_FILE = ROOT / "data" / "parquet" / "phase_c_events.parquet"
@@ -124,6 +124,97 @@ def load_phase_c_history() -> pd.DataFrame:
     return df[df["direction"] == "BULLISH"].copy()
 
 
+def render_weekly_chart(isin: str, symbol: str, height: int = 540) -> None:
+    with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+        params = yaml.safe_load(f)
+
+    daily = pd.read_parquet(DAILY_DIR / f"{isin}.parquet")
+    struct = build_market_structure(daily, price_mode="split_only")
+    zones, snaps = build_zone_history(struct)
+    events = detect_events(struct, snaps, params)
+
+    last = struct.iloc[-1]
+    last_wk = str(pd.Timestamp(last["week_start"]).date())
+    wk_evs = [e for e in events if e.week_start == last_wk]
+    brief = evaluate_position_and_brief(HoldingProfile(isin, symbol, "TACTICAL", True), last, snaps[-1], wk_evs)
+
+    col_a, col_b = st.columns([2.2, 1])
+    with col_b:
+        st.markdown("### Conditional Scenario Brief")
+        st.info(f"**Action:** {brief['action']} ({brief['urgency']}) | **Regime:** {brief['st_regime']}")
+        st.write(f"**Close ({last_wk}):** Rs {brief['close']} | **Confirmed:** {brief['is_confirmed']}")
+        st.write(f"**Obstacle Above:** {brief['obstacle_above']}")
+        st.write(f"**Floor Below #1:** {brief['floor_below_1']}")
+        st.write(f"**Floor Below #2:** {brief['floor_below_2']}")
+        st.success(f"**Bull Trigger:** {brief['bullish_scenario']}")
+        st.error(f"**Bear Invalidation:** {brief['bearish_scenario']}")
+
+    with col_a:
+        plot_df = struct.tail(120).copy()
+        fig = go.Figure()
+        fig.add_trace(
+            go.Candlestick(
+                x=plot_df["week_start"],
+                open=plot_df["open"],
+                high=plot_df["high"],
+                low=plot_df["low"],
+                close=plot_df["close"],
+                name=symbol,
+            )
+        )
+        fig.add_trace(go.Scatter(x=plot_df["week_start"], y=plot_df["st_7_line"], name="ST(7,3)", line=dict(color="green", width=1.5)))
+        fig.add_trace(go.Scatter(x=plot_df["week_start"], y=plot_df["st_10_line"], name="ST(10,3)", line=dict(color="darkgreen", width=1.5, dash="dot")))
+        if "W_EMA_200" in plot_df.columns:
+            fig.add_trace(go.Scatter(x=plot_df["week_start"], y=plot_df["W_EMA_200"], name="W_EMA_200", line=dict(color="blue", width=1.5)))
+
+        for z in snaps[-1]:
+            if z.state in ("ACTIVE", "BROKEN_CANDIDATE_FLIP", "CONFIRMED_FLIPPED"):
+                fill_col = "rgba(0, 180, 120, 0.15)" if "DEMAND" in z.current_role else "rgba(30, 120, 240, 0.15)"
+                fig.add_hrect(y0=z.zone_low, y1=z.zone_high, fillcolor=fill_col, line_width=0)
+
+        fig.update_layout(height=height, xaxis_rangeslider_visible=False, title=f"{symbol} — Weekly Structure & Zones")
+        st.plotly_chart(fig, use_container_width=True)
+
+
+def _format_scan_table(df: pd.DataFrame) -> None:
+    display_cols = [
+        "symbol",
+        "setup_label",
+        "priority_score",
+        "close",
+        "obstacle_above",
+        "floor_below",
+        "indicative_rr",
+        "median_turnover_cr",
+        "median_delivery_pct",
+        "rsi_14",
+        "liquidity_tier",
+        "is_confirmed",
+        "events_str",
+    ]
+    cols = [c for c in display_cols if c in df.columns]
+    st.dataframe(
+        df[cols],
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "symbol": st.column_config.TextColumn("Symbol", width="small"),
+            "setup_label": st.column_config.TextColumn("Setup", width="medium"),
+            "priority_score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%.0f"),
+            "close": st.column_config.NumberColumn("Close (₹)", format="₹%.2f"),
+            "obstacle_above": st.column_config.TextColumn("Obstacle Above", width="medium"),
+            "floor_below": st.column_config.TextColumn("Floor Below", width="medium"),
+            "indicative_rr": st.column_config.NumberColumn("R:R", format="%.1fx"),
+            "median_turnover_cr": st.column_config.NumberColumn("Turnover (Cr)", format="%.1f"),
+            "median_delivery_pct": st.column_config.NumberColumn("Deliv %", format="%.1f%%"),
+            "rsi_14": st.column_config.NumberColumn("RSI(14)", format="%.1f"),
+            "liquidity_tier": st.column_config.TextColumn("Tier", width="small"),
+            "is_confirmed": st.column_config.CheckboxColumn("Conf."),
+            "events_str": st.column_config.TextColumn("Triggered Events", width="large"),
+        },
+    )
+
+
 def main() -> None:
     st.title("NSE Weekly Structure, Zone-Event & Position Engine")
     page = st.sidebar.radio(
@@ -145,7 +236,12 @@ def main() -> None:
 
     if page == "1. Daily Command Center":
         only_tradable = st.sidebar.checkbox("Operationally Tradable Only (EQ, >= Rs 1 Cr)", value=True)
-        df = scan_df[scan_df["is_tradable"]] if only_tradable else scan_df
+        df = scan_df[scan_df["is_tradable"]].copy() if only_tradable else scan_df.copy()
+
+        wk_start = str(df["week_start"].iloc[0]) if not df.empty else "N/A"
+        wk_end = str(df["week_end"].iloc[0]) if not df.empty else "N/A"
+        wk_conf = bool(df["is_confirmed"].iloc[0]) if not df.empty else False
+        st.caption(f"**Active Scan Week:** {wk_start} to {wk_end}  |  **Weekly Candle Status:** {'Confirmed Close' if wk_conf else 'Developing Mid-Week'}")
 
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Universe Scanned", f"{len(df):,}")
@@ -153,70 +249,56 @@ def main() -> None:
         c3.metric("Developing Priority (Mid-Week)", int((df["bucket"] == "DEVELOPING_PRIORITY").sum()))
         c4.metric("Watch Candidates (55-74)", int((df["bucket"] == "WATCH_CANDIDATE").sum()))
 
-        st.subheader("Priority Setups (Buy/Buy Regime)")
-        prio = df[df["priority_score"] >= 75.0]
-        st.dataframe(prio, use_container_width=True, hide_index=True)
+        st.divider()
 
-        st.subheader("Secondary Watch Candidates (55 - 74)")
+        f1, f2, f3 = st.columns([2, 1.5, 1.5])
+        active_setups = sorted([s for s in df[df["priority_score"] >= 55.0]["setup_label"].unique() if s != "NONE"])
+        sel_setups = f1.multiselect("Filter by Setup Type", active_setups, default=[])
+        tiers = sorted(df["liquidity_tier"].dropna().unique().tolist())
+        sel_tiers = f2.multiselect("Filter by Liquidity Tier", tiers, default=[])
+        sym_search = f3.text_input("Quick Symbol Search").strip().upper()
+
+        if sel_setups:
+            df = df[df["setup_label"].isin(sel_setups)]
+        if sel_tiers:
+            df = df[df["liquidity_tier"].isin(sel_tiers)]
+        if sym_search:
+            df = df[df["symbol"].str.upper().str.contains(sym_search)]
+
+        prio = df[df["priority_score"] >= 75.0]
+        st.subheader(f"Priority Setups — Buy/Buy Regime ({len(prio)})")
+        if prio.empty:
+            st.info("No stocks match the current filter in the Priority tier.")
+        else:
+            _format_scan_table(prio)
+
+            with st.expander("Quick Chart & Scenario Preview (Priority Setups)", expanded=False):
+                preview_sym = st.selectbox("Select Priority Stock to Inspect", prio["symbol"].tolist(), key="cc_preview")
+                p_isin = str(prio[prio["symbol"] == preview_sym].iloc[0]["isin"])
+                render_weekly_chart(p_isin, preview_sym, height=440)
+
         watch = df[(df["priority_score"] >= 55.0) & (df["priority_score"] < 75.0)]
-        st.dataframe(watch.head(100), use_container_width=True, hide_index=True)
+        st.subheader(f"Secondary Watch Candidates — Score 55 to 74 ({len(watch)})")
+        if watch.empty:
+            st.info("No stocks match the current filter in the Watch tier.")
+        else:
+            _format_scan_table(watch.head(100))
 
     elif page == "2. Stock Deep-Dive & Scenario Brief":
         symbols = sorted(scan_df["symbol"].unique().tolist())
         default_idx = symbols.index("DATAPATTNS") if "DATAPATTNS" in symbols else (symbols.index("MACPOWER") if "MACPOWER" in symbols else 0)
-        sel_sym = st.selectbox("Select NSE Stock", symbols, index=default_idx)
+        sel_sym = st.selectbox("Select NSE Stock (type to search)", symbols, index=default_idx)
         row_meta = scan_df[scan_df["symbol"] == sel_sym].iloc[0]
         isin = row_meta["isin"]
 
+        render_weekly_chart(isin, sel_sym, height=580)
+
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
             params = yaml.safe_load(f)
-
         daily = pd.read_parquet(DAILY_DIR / f"{isin}.parquet")
         struct = build_market_structure(daily, price_mode="split_only")
-        zones, snaps = build_zone_history(struct)
+        _, snaps = build_zone_history(struct)
         events = detect_events(struct, snaps, params)
-
-        last = struct.iloc[-1]
-        last_wk = str(pd.Timestamp(last["week_start"]).date())
-        wk_evs = [e for e in events if e.week_start == last_wk]
-        brief = evaluate_position_and_brief(HoldingProfile(isin, sel_sym, "TACTICAL", True), last, snaps[-1], wk_evs)
-
-        col_a, col_b = st.columns([2, 1])
-        with col_b:
-            st.markdown("### Conditional Scenario Brief")
-            st.info(f"**Action:** {brief['action']} ({brief['urgency']}) | **ST Regime:** {brief['st_regime']}")
-            st.write(f"**Close ({last_wk}):** Rs {brief['close']} | **Confirmed:** {brief['is_confirmed']}")
-            st.write(f"**Obstacle Above:** {brief['obstacle_above']}")
-            st.write(f"**Floor Below #1:** {brief['floor_below_1']}")
-            st.write(f"**Floor Below #2:** {brief['floor_below_2']}")
-            st.success(f"**Bull Trigger:** {brief['bullish_scenario']}")
-            st.error(f"**Bear Invalidation:** {brief['bearish_scenario']}")
-
-        with col_a:
-            plot_df = struct.tail(120).copy()
-            fig = go.Figure()
-            fig.add_trace(
-                go.Candlestick(
-                    x=plot_df["week_start"],
-                    open=plot_df["open"],
-                    high=plot_df["high"],
-                    low=plot_df["low"],
-                    close=plot_df["close"],
-                    name=sel_sym,
-                )
-            )
-            fig.add_trace(go.Scatter(x=plot_df["week_start"], y=plot_df["st_7_line"], name="ST(7,3)", line=dict(color="green", width=1.5)))
-            fig.add_trace(go.Scatter(x=plot_df["week_start"], y=plot_df["st_10_line"], name="ST(10,3)", line=dict(color="darkgreen", width=1.5, dash="dot")))
-            if "W_EMA_200" in plot_df.columns:
-                fig.add_trace(go.Scatter(x=plot_df["week_start"], y=plot_df["W_EMA_200"], name="W_EMA_200", line=dict(color="blue", width=1.5)))
-
-            for z in snaps[-1]:
-                if z.state in ("ACTIVE", "BROKEN_CANDIDATE_FLIP", "CONFIRMED_FLIPPED"):
-                    fill_col = "rgba(0, 180, 120, 0.15)" if "DEMAND" in z.current_role else "rgba(30, 120, 240, 0.15)"
-                    fig.add_hrect(y0=z.zone_low, y1=z.zone_high, fillcolor=fill_col, line_width=0)
-
-            fig.update_layout(height=580, xaxis_rangeslider_visible=False, title=f"{sel_sym} - Weekly Chart (Monday Week Labels)")
-            st.plotly_chart(fig, use_container_width=True)
 
         st.subheader("Recent Detected Events")
         if events:
@@ -229,27 +311,25 @@ def main() -> None:
 
         st.markdown("#### Add / Update Watchlist Symbol")
         with st.form("add_watch"):
-            sym_in = st.text_input("NSE Symbol (e.g., HAL, BSE, BEL)").strip().upper()
+            symbols = sorted(scan_df["symbol"].unique().tolist())
+            sym_in = st.selectbox("Select NSE Symbol", [""] + symbols)
             mode_in = st.selectbox("Policy Mode", ["TACTICAL", "LONG_TERM"])
             in_pos = st.checkbox("Currently Holding Position", value=False)
             entry_px = st.number_input("Entry Price (optional)", min_value=0.0, value=0.0)
             notes_in = st.text_input("Notes")
             if st.form_submit_button("Save to Watchlist") and sym_in:
                 match = scan_df[scan_df["symbol"] == sym_in]
-                if match.empty:
-                    st.error(f"Symbol {sym_in} not found in latest scan.")
-                else:
-                    isin_val = str(match.iloc[0]["isin"])
-                    con = duckdb.connect(str(DB_FILE))
-                    con.execute(
-                        """
-                        INSERT OR REPLACE INTO watchlist_holdings (isin, symbol, mode, in_position, entry_price, notes)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        """,
-                        [isin_val, sym_in, mode_in, in_pos, entry_px if entry_px > 0 else None, notes_in],
-                    )
-                    con.close()
-                    st.success(f"Saved {sym_in} ({isin_val}). Re-run daily_scan to refresh briefs.")
+                isin_val = str(match.iloc[0]["isin"])
+                con = duckdb.connect(str(DB_FILE))
+                con.execute(
+                    """
+                    INSERT OR REPLACE INTO watchlist_holdings (isin, symbol, mode, in_position, entry_price, notes)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    [isin_val, sym_in, mode_in, in_pos, entry_px if entry_px > 0 else None, notes_in],
+                )
+                con.close()
+                st.success(f"Saved {sym_in} ({isin_val}). Re-run daily_scan to refresh briefs.")
 
     elif page == "4. Empirical Research Lab":
         st.subheader("Phase C Full-Universe NSE Empirical Validation Summary")
@@ -272,14 +352,26 @@ def main() -> None:
         ev_df = load_phase_c_history()
         if not ev_df.empty:
             st.markdown("#### Full Historical Bullish Events (phase_c_events.parquet)")
-            f1, f2, f3 = st.columns(3)
-            sym_q = f1.text_input("Filter Symbol (e.g., DATAPATTNS)").strip().upper()
-            wk_from = f2.text_input("Week Start From (YYYY-MM-DD)", value="2026-01-01").strip()
-            only_t1 = f3.checkbox("Tier-1 Buy/Buy Aligned Only", value=True)
+            all_syms = sorted(ev_df["symbol"].dropna().unique().tolist())
+
+            f1, f2, f3, f4 = st.columns([2, 1.5, 1.2, 1.2])
+            sel_syms = f1.multiselect("Pick NSE Symbols (type to autocomplete)", all_syms, default=[])
+            fuzzy_q = f2.text_input("Or Fuzzy Search (e.g., datapattern)").strip().upper()
+            wk_from = f3.text_input("Week Start From", value="2026-01-01").strip()
+            only_t1 = f4.checkbox("Tier-1 Buy/Buy Only", value=True)
 
             sub = ev_df[ev_df["is_tradable"]]
-            if sym_q:
-                sub = sub[sub["symbol"].str.upper().str.contains(sym_q)]
+            if sel_syms:
+                sub = sub[sub["symbol"].isin(sel_syms)]
+            elif fuzzy_q:
+                matched_syms = {
+                    s for s in all_syms
+                    if fuzzy_q in s or difflib.SequenceMatcher(None, fuzzy_q, s).ratio() >= 0.65
+                }
+                if matched_syms:
+                    st.caption(f"Matched symbols: {', '.join(sorted(matched_syms)[:10])}")
+                sub = sub[sub["symbol"].isin(matched_syms)]
+
             if wk_from:
                 sub = sub[sub["week_start"].astype(str) >= wk_from]
             if only_t1 and "tier_tag" in sub.columns:
