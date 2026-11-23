@@ -7,3 +7,4 @@ plotly
 pyyaml
 requests
 beautifulsoup4
+curl_cffi
