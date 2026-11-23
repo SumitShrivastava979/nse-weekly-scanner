@@ -2,6 +2,7 @@
 
 import datetime as dt
 import difflib
+import html
 import json
 import sys
 import urllib.request
@@ -32,6 +33,91 @@ CONFIG_FILE = ROOT / "config" / "strategy_params.yaml"
 REPORT_FILE = ROOT / "reports" / "phase_c_empirical_summary.md"
 
 st.set_page_config(page_title="NSE Weekly Structure & Zone Engine", layout="wide")
+
+
+def _inject_custom_css() -> None:
+    st.markdown(
+        """
+        <style>
+        .block-container { padding-top: 1.4rem; padding-bottom: 2rem; max-width: 1460px; }
+        div[data-testid="stMetric"] {
+            background: #1B2230;
+            border: 1px solid #2A3447;
+            border-radius: 8px;
+            padding: 10px 14px;
+        }
+        table.nse-grid {
+            width: 100%;
+            border-collapse: collapse;
+            table-layout: fixed;
+            font-size: 12.5px;
+            line-height: 1.32;
+            background: #181F2C;
+            border: 1px solid #2A3447;
+            border-radius: 8px;
+            overflow: hidden;
+        }
+        table.nse-grid thead th {
+            background: #20293A;
+            color: #9FB0C7;
+            font-weight: 600;
+            font-size: 11.5px;
+            text-align: left;
+            padding: 8px 7px;
+            border-bottom: 1px solid #2E3A50;
+            white-space: normal;
+            word-wrap: break-word;
+            vertical-align: bottom;
+        }
+        table.nse-grid tbody td {
+            padding: 7px 7px;
+            border-bottom: 1px solid #232C3D;
+            color: #E2E8F0;
+            white-space: normal;
+            word-wrap: break-word;
+            vertical-align: middle;
+        }
+        table.nse-grid tbody tr:hover { background: #222B3C; }
+        .sym-cell { font-weight: 700; color: #F8FAFC; font-size: 13px; }
+        .tier-sub { display: block; font-size: 10.5px; color: #8B9BB4; font-weight: 400; }
+        .setup-pill {
+            display: inline-block;
+            padding: 2px 6px;
+            border-radius: 4px;
+            background: #243044;
+            color: #CBD5E1;
+            font-size: 11px;
+            font-weight: 500;
+        }
+        .score-wrap { display: flex; align-items: center; gap: 6px; }
+        .score-track {
+            flex: 1;
+            height: 7px;
+            background: #2A3447;
+            border-radius: 4px;
+            overflow: hidden;
+            min-width: 42px;
+        }
+        .score-fill { height: 100%; border-radius: 4px; }
+        .score-num { font-weight: 700; font-size: 12px; min-width: 20px; text-align: right; }
+        .fund-badge {
+            display: inline-block;
+            padding: 2px 7px;
+            border-radius: 10px;
+            font-size: 11px;
+            font-weight: 600;
+        }
+        .fund-exc { background: rgba(16, 185, 129, 0.18); color: #34D399; border: 1px solid rgba(52, 211, 153, 0.35); }
+        .fund-good { background: rgba(56, 189, 248, 0.16); color: #38BDF8; border: 1px solid rgba(56, 189, 248, 0.35); }
+        .fund-fair { background: rgba(245, 158, 11, 0.16); color: #FBBF24; border: 1px solid rgba(245, 158, 11, 0.35); }
+        .fund-weak { background: rgba(239, 68, 68, 0.16); color: #F87171; border: 1px solid rgba(248, 113, 113, 0.35); }
+        .fund-na { color: #64748B; font-size: 11.5px; }
+        .num-cell { text-align: right; font-variant-numeric: tabular-nums; }
+        .lvl-cell { font-size: 11.5px; color: #CBD5E1; }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def _get_secret(key: str) -> str:
@@ -106,6 +192,7 @@ def init_cloud_dashboard() -> None:
 
 
 init_cloud_dashboard()
+_inject_custom_css()
 
 
 @st.cache_data(ttl=300)
@@ -298,53 +385,89 @@ def _attach_fundamentals(df: pd.DataFrame, fund_df: pd.DataFrame) -> pd.DataFram
     return out
 
 
-def _format_scan_table(df: pd.DataFrame, table_key: str) -> None:
-    display_cols = [
-        "symbol",
-        "setup_label",
-        "priority_score",
-        "fund_rating",
-        "close",
-        "obstacle_above",
-        "floor_below",
-        "indicative_rr",
-        "median_turnover_cr",
-        "median_delivery_pct",
-        "rsi_14",
-        "liquidity_tier",
-        "is_confirmed",
-        "events_str",
-    ]
-    cols = [c for c in display_cols if c in df.columns]
-    view_df = df[cols].reset_index(drop=True)
-    event = st.dataframe(
-        view_df,
-        key=table_key,
-        use_container_width=True,
-        hide_index=True,
-        on_select="rerun",
-        selection_mode="single-row",
-        column_config={
-            "symbol": st.column_config.TextColumn("Symbol", width="small"),
-            "setup_label": st.column_config.TextColumn("Setup", width="medium"),
-            "priority_score": st.column_config.ProgressColumn("Pattern Score", min_value=0, max_value=100, format="%.0f"),
-            "fund_rating": st.column_config.TextColumn("Fundamentals", width="small"),
-            "close": st.column_config.NumberColumn("Close (₹)", format="₹%.2f"),
-            "obstacle_above": st.column_config.TextColumn("Obstacle Above", width="medium"),
-            "floor_below": st.column_config.TextColumn("Floor Below", width="medium"),
-            "indicative_rr": st.column_config.NumberColumn("Headroom:Floor", format="%.1fx"),
-            "median_turnover_cr": st.column_config.NumberColumn("Turnover (Cr)", format="%.1f"),
-            "median_delivery_pct": st.column_config.NumberColumn("Deliv %", format="%.1f%%"),
-            "rsi_14": st.column_config.NumberColumn("RSI(14)", format="%.1f"),
-            "liquidity_tier": st.column_config.TextColumn("Tier", width="small"),
-            "is_confirmed": st.column_config.CheckboxColumn("Conf."),
-            "events_str": st.column_config.TextColumn("Triggered Events", width="large"),
-        },
-    )
-    if event and event.selection and event.selection.rows:
-        sel_idx = event.selection.rows[0]
-        clicked_sym = str(view_df.iloc[sel_idx]["symbol"])
-        _jump_to_stock(clicked_sym)
+def _score_color(score: float) -> str:
+    if score >= 80.0:
+        return "#10B981"
+    if score >= 65.0:
+        return "#F59E0B"
+    return "#EF4444"
+
+
+def _fund_badge_html(rating: str) -> str:
+    cls_map = {
+        "Excellent": "fund-exc",
+        "Good": "fund-good",
+        "Fair": "fund-fair",
+        "Weak": "fund-weak",
+    }
+    cls = cls_map.get(rating)
+    if not cls:
+        return '<span class="fund-na">—</span>'
+    return f'<span class="fund-badge {cls}">{html.escape(rating)}</span>'
+
+
+def _render_wrapped_table(df: pd.DataFrame) -> None:
+    rows_html: list[str] = []
+    for _, r in df.iterrows():
+        sym = html.escape(str(r["symbol"]))
+        tier = html.escape(str(r.get("liquidity_tier", "")).replace("_", " "))
+        setup = html.escape(str(r.get("setup_label", "")).replace("_", " "))
+        sc = float(r.get("priority_score", 0.0))
+        bar_col = _score_color(sc)
+        fund_html = _fund_badge_html(str(r.get("fund_rating", "—")))
+        close_px = f"₹{float(r['close']):,.2f}" if pd.notna(r.get("close")) else "—"
+        obs = html.escape(str(r.get("obstacle_above", "—")))
+        flr = html.escape(str(r.get("floor_below", "—")))
+        rr = f"{float(r['indicative_rr']):.1f}x" if pd.notna(r.get("indicative_rr")) else "—"
+        tov = f"{float(r['median_turnover_cr']):.1f}" if pd.notna(r.get("median_turnover_cr")) else "—"
+        dlv = f"{float(r['median_delivery_pct']):.0f}%" if pd.notna(r.get("median_delivery_pct")) else "—"
+        rsi = f"{float(r['rsi_14']):.1f}" if pd.notna(r.get("rsi_14")) else "—"
+        conf = "✓" if bool(r.get("is_confirmed")) else "…"
+
+        rows_html.append(
+            f"<tr>"
+            f"<td><span class='sym-cell'>{sym}</span><span class='tier-sub'>{tier}</span></td>"
+            f"<td><span class='setup-pill'>{setup}</span></td>"
+            f"<td><div class='score-wrap'><div class='score-track'><div class='score-fill' style='width:{min(100, sc):.0f}%;background:{bar_col};'></div></div><span class='score-num' style='color:{bar_col};'>{sc:.0f}</span></div></td>"
+            f"<td>{fund_html}</td>"
+            f"<td class='num-cell'>{close_px}</td>"
+            f"<td class='lvl-cell'>{obs}</td>"
+            f"<td class='lvl-cell'>{flr}</td>"
+            f"<td class='num-cell'>{rr}</td>"
+            f"<td class='num-cell'>{tov}</td>"
+            f"<td class='num-cell'>{dlv}</td>"
+            f"<td class='num-cell'>{rsi}</td>"
+            f"<td style='text-align:center;'>{conf}</td>"
+            f"</tr>"
+        )
+
+    table_html = f"""
+    <table class="nse-grid">
+      <colgroup>
+        <col style="width:11%;"><col style="width:14%;"><col style="width:10%;"><col style="width:9%;">
+        <col style="width:8%;"><col style="width:14%;"><col style="width:14%;"><col style="width:5%;">
+        <col style="width:6%;"><col style="width:5%;"><col style="width:4%;"><col style="width:3%;">
+      </colgroup>
+      <thead>
+        <tr>
+          <th>Symbol &amp;<br>Tier</th>
+          <th>Pattern<br>Setup</th>
+          <th>Pattern<br>Score</th>
+          <th>Screener<br>Rating</th>
+          <th style="text-align:right;">Close<br>(₹)</th>
+          <th>Obstacle<br>Above</th>
+          <th>Floor<br>Below</th>
+          <th style="text-align:right;">Head/<br>Floor</th>
+          <th style="text-align:right;">T/O<br>(Cr)</th>
+          <th style="text-align:right;">Deliv<br>%</th>
+          <th style="text-align:right;">RSI<br>(14)</th>
+          <th style="text-align:center;">Cnf</th>
+        </tr>
+      </thead>
+      <tbody>{''.join(rows_html)}</tbody>
+    </table>
+    """
+    st.markdown(table_html, unsafe_allow_html=True)
 
 
 def main() -> None:
@@ -362,7 +485,7 @@ def main() -> None:
     page = st.sidebar.radio("Navigation", pages, key="nav_page")
 
     if not DB_FILE.exists():
-        st.warning("Run python -m src.scanner.daily_scan first to populate scanner_state.duckdb.")
+        st.warning("Run `python -m src.scanner.daily_scan` first to populate scanner_state.duckdb.")
         return
 
     scan_df, briefs_df, hist_df = load_scan_tables()
@@ -427,8 +550,7 @@ def main() -> None:
         mode_tag = "LIVE SCAN" if is_latest else "HISTORICAL ARCHIVE"
         st.caption(
             f"**{mode_tag}**  |  **Week:** {cur_wk} to {wk_end}  |  "
-            f"**Candle Status:** {'Confirmed Close' if wk_conf else 'Developing Mid-Week'}  |  "
-            f"*Click any row to open its full chart & scenario brief.*"
+            f"**Candle Status:** {'Confirmed Close' if wk_conf else 'Developing Mid-Week'}"
         )
 
         c1, c2, c3, c4 = st.columns(4)
@@ -457,34 +579,44 @@ def main() -> None:
             df = df[df["symbol"].str.upper().str.contains(sym_search)]
 
         prio = df[df["priority_score"] >= 75.0].sort_values(["priority_score", "median_turnover_cr"], ascending=[False, False])
-        st.subheader(f"Priority Setups — Buy/Buy Regime ({len(prio)})")
-        if prio.empty:
-            st.info("No stocks match the current filter in the Priority tier for this week.")
-        else:
-            _format_scan_table(prio, table_key=f"prio_tbl_{cur_wk}")
-
         watch = df[(df["priority_score"] >= 55.0) & (df["priority_score"] < 75.0)].sort_values(
             ["priority_score", "median_turnover_cr"], ascending=[False, False]
         )
 
-        # Compact Fundamental Modal Launcher right between Priority and Watchlist
         cand_list = pd.concat([prio, watch], ignore_index=True)["symbol"].unique().tolist()
         if cand_list:
-            m1, m2 = st.columns([2.5, 1.2])
-            modal_sym = m1.selectbox(
-                "Inspect Screener.in Fundamental Breakdown (Modal)",
+            act1, act2, act3, act4 = st.columns([2.2, 1.1, 1.2, 1.3])
+            action_sym = act1.selectbox(
+                "Select Candidate Stock",
                 cand_list,
                 label_visibility="collapsed",
-                key=f"modal_pick_{cur_wk}",
+                key=f"act_pick_{cur_wk}",
             )
-            if m2.button("Inspect Fundamentals", use_container_width=True, key=f"modal_btn_{cur_wk}"):
-                show_fundamental_modal(modal_sym)
+            if act2.button("Open Chart & Brief", use_container_width=True, key=f"chart_btn_{cur_wk}"):
+                _jump_to_stock(action_sym)
+            if act3.button("Fundamentals Modal", use_container_width=True, key=f"modal_btn_{cur_wk}"):
+                show_fundamental_modal(action_sym)
+
+            missing_prio = [s for s in prio["symbol"].tolist() if s not in set(fund_df["symbol"])] if not fund_df.empty else prio["symbol"].tolist()
+            sync_label = f"Sync Priority ({len(missing_prio)})" if missing_prio else "Sync Top 40"
+            if act4.button(sync_label, use_container_width=True, key=f"sync_btn_{cur_wk}"):
+                batch = missing_prio[:40] if missing_prio else cand_list[:40]
+                with st.spinner(f"Fetching Screener.in ratings for {len(batch)} stocks..."):
+                    refresh_fundamentals_cache(batch, ttl_days=7, max_new_fetches=40, pause_sec=0.8)
+                st.cache_data.clear()
+                st.rerun()
+
+        st.subheader(f"Priority Setups — Buy/Buy Regime ({len(prio)})")
+        if prio.empty:
+            st.info("No stocks match the current filter in the Priority tier for this week.")
+        else:
+            _render_wrapped_table(prio)
 
         st.subheader(f"Secondary Watch Candidates — Score 55 to 74 ({len(watch)})")
         if watch.empty:
             st.info("No stocks match the current filter in the Watch tier for this week.")
         else:
-            _format_scan_table(watch.head(100), table_key=f"watch_tbl_{cur_wk}")
+            _render_wrapped_table(watch.head(100))
 
     elif page == "2. Stock Deep-Dive & Scenario Brief":
         symbols = sorted(scan_df["symbol"].unique().tolist())
@@ -539,21 +671,21 @@ def main() -> None:
                     [isin_val, sym_in, mode_in, in_pos, entry_px if entry_px > 0 else None, notes_in],
                 )
                 con.close()
-                st.success(f"Saved {sym_in} ({isin_val}). Re-run daily_scan to refresh briefs.")
+                st.success(f"Saved {sym_in} ({isin_val}). Re-run `daily_scan` to refresh briefs.")
 
     elif page == "4. Empirical Research Lab":
         st.subheader("Phase C Full-Universe NSE Empirical Validation Summary")
         if REPORT_FILE.exists():
             st.markdown(REPORT_FILE.read_text(encoding="utf-8"))
         else:
-            st.info("Run python -m src.research.phase_c_matrix to generate the report.")
+            st.info("Run `python -m src.research.phase_c_matrix` to generate the report.")
 
     elif page == "5. Historical Signals Log":
         st.subheader("Historical Priority Alerts & Bullish Zone-Event Archive")
         latest_px = scan_df.set_index("isin")["close"].to_dict()
 
         if not hist_df.empty:
-            st.markdown("#### Weekly Scan Archive (scan_history, Score >= 55)")
+            st.markdown("#### Weekly Scan Archive (`scan_history`, Score >= 55)")
             h_view = hist_df.copy()
             h_view["current_close"] = h_view["isin"].map(latest_px)
             h_view["return_since_pct"] = ((h_view["current_close"] - h_view["close"]) / h_view["close"] * 100.0).round(2)
@@ -561,7 +693,7 @@ def main() -> None:
 
         ev_df = load_phase_c_history()
         if not ev_df.empty:
-            st.markdown("#### Full Historical Bullish Events (phase_c_events.parquet)")
+            st.markdown("#### Full Historical Bullish Events (`phase_c_events.parquet`)")
             all_syms = sorted(ev_df["symbol"].dropna().unique().tolist())
 
             f1, f2, f3, f4 = st.columns([2, 1.5, 1.2, 1.2])
