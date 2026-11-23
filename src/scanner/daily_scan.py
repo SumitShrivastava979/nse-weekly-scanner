@@ -204,7 +204,7 @@ def run_full_scan() -> pd.DataFrame:
 
     master = pd.read_parquet(UNIVERSE_FILE).set_index("ISIN")
     cand_syms = (
-        scan_df.loc[(scan_df['is_tradable']) & (scan_df['priority_score'] >= 55.0)]
+        scan_df.loc[(scan_df['is_tradable']) & (scan_df['priority_score'] >= 75.0)]
         .sort_values(['priority_score', 'median_turnover_cr'], ascending=[False, False])['symbol']
         .tolist()
     )

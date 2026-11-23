@@ -56,6 +56,7 @@ def _inject_custom_css() -> None:
             border: 1px solid #2A3447;
             border-radius: 8px;
             overflow: hidden;
+            margin-bottom: 1rem;
         }
         table.nse-grid thead th {
             background: #20293A;
@@ -72,48 +73,48 @@ def _inject_custom_css() -> None:
         table.nse-grid tbody td {
             padding: 7px 7px;
             border-bottom: 1px solid #232C3D;
-            color: #E2E8F0;
+            color: #DCE4EE;
             white-space: normal;
             word-wrap: break-word;
             vertical-align: middle;
         }
         table.nse-grid tbody tr:hover { background: #222B3C; }
-        .sym-cell { font-weight: 700; color: #F8FAFC; font-size: 13px; }
+        .sym-cell { font-weight: 700; color: #EEF2F6; font-size: 13px; }
         .tier-sub { display: block; font-size: 10.5px; color: #8B9BB4; font-weight: 400; }
         .setup-pill {
             display: inline-block;
             padding: 2px 6px;
             border-radius: 4px;
             background: #243044;
-            color: #CBD5E1;
+            color: #C4D0DF;
             font-size: 11px;
             font-weight: 500;
         }
         .score-wrap { display: flex; align-items: center; gap: 6px; }
         .score-track {
             flex: 1;
-            height: 7px;
-            background: #2A3447;
+            height: 6px;
+            background: #283245;
             border-radius: 4px;
             overflow: hidden;
             min-width: 42px;
         }
         .score-fill { height: 100%; border-radius: 4px; }
-        .score-num { font-weight: 700; font-size: 12px; min-width: 20px; text-align: right; }
+        .score-num { font-weight: 600; font-size: 12px; min-width: 20px; text-align: right; }
         .fund-badge {
             display: inline-block;
-            padding: 2px 7px;
+            padding: 2px 8px;
             border-radius: 10px;
             font-size: 11px;
             font-weight: 600;
         }
-        .fund-exc { background: rgba(16, 185, 129, 0.18); color: #34D399; border: 1px solid rgba(52, 211, 153, 0.35); }
-        .fund-good { background: rgba(56, 189, 248, 0.16); color: #38BDF8; border: 1px solid rgba(56, 189, 248, 0.35); }
-        .fund-fair { background: rgba(245, 158, 11, 0.16); color: #FBBF24; border: 1px solid rgba(245, 158, 11, 0.35); }
-        .fund-weak { background: rgba(239, 68, 68, 0.16); color: #F87171; border: 1px solid rgba(248, 113, 113, 0.35); }
+        .fund-exc { background: rgba(94, 158, 132, 0.18); color: #7EC4A6; border: 1px solid rgba(126, 196, 166, 0.30); }
+        .fund-good { background: rgba(96, 150, 186, 0.18); color: #82B8D9; border: 1px solid rgba(130, 184, 217, 0.30); }
+        .fund-fair { background: rgba(194, 155, 82, 0.18); color: #D4B270; border: 1px solid rgba(212, 178, 112, 0.30); }
+        .fund-weak { background: rgba(181, 101, 101, 0.18); color: #C98282; border: 1px solid rgba(201, 130, 130, 0.30); }
         .fund-na { color: #64748B; font-size: 11.5px; }
         .num-cell { text-align: right; font-variant-numeric: tabular-nums; }
-        .lvl-cell { font-size: 11.5px; color: #CBD5E1; }
+        .lvl-cell { font-size: 11.5px; color: #C4D0DF; }
         </style>
         """,
         unsafe_allow_html=True,
@@ -387,10 +388,10 @@ def _attach_fundamentals(df: pd.DataFrame, fund_df: pd.DataFrame) -> pd.DataFram
 
 def _score_color(score: float) -> str:
     if score >= 80.0:
-        return "#10B981"
+        return "#5E9E84"  # Muted Sage Green
     if score >= 65.0:
-        return "#F59E0B"
-    return "#EF4444"
+        return "#C29B52"  # Muted Warm Ochre
+    return "#B56565"      # Muted Dusty Terracotta
 
 
 def _fund_badge_html(rating: str) -> str:
@@ -582,37 +583,52 @@ def main() -> None:
         watch = df[(df["priority_score"] >= 55.0) & (df["priority_score"] < 75.0)].sort_values(
             ["priority_score", "median_turnover_cr"], ascending=[False, False]
         )
+        cached_syms = set(fund_df["symbol"].astype(str)) if not fund_df.empty else set()
 
-        cand_list = pd.concat([prio, watch], ignore_index=True)["symbol"].unique().tolist()
-        if cand_list:
-            act1, act2, act3, act4 = st.columns([2.2, 1.1, 1.2, 1.3])
-            action_sym = act1.selectbox(
-                "Select Candidate Stock",
-                cand_list,
-                label_visibility="collapsed",
-                key=f"act_pick_{cur_wk}",
-            )
-            if act2.button("Open Chart & Brief", use_container_width=True, key=f"chart_btn_{cur_wk}"):
-                _jump_to_stock(action_sym)
-            if act3.button("Fundamentals Modal", use_container_width=True, key=f"modal_btn_{cur_wk}"):
-                show_fundamental_modal(action_sym)
-
-            missing_prio = [s for s in prio["symbol"].tolist() if s not in set(fund_df["symbol"])] if not fund_df.empty else prio["symbol"].tolist()
-            sync_label = f"Sync Priority ({len(missing_prio)})" if missing_prio else "Sync Top 40"
-            if act4.button(sync_label, use_container_width=True, key=f"sync_btn_{cur_wk}"):
-                batch = missing_prio[:40] if missing_prio else cand_list[:40]
-                with st.spinner(f"Fetching Screener.in ratings for {len(batch)} stocks..."):
+        # Priority Section Header + Dedicated Priority Controls
+        p_hdr, p_pick, p_chart, p_modal, p_sync = st.columns([2.3, 1.5, 0.9, 1.0, 1.1])
+        p_hdr.subheader(f"Priority Setups ({len(prio)})")
+        if not prio.empty:
+            prio_syms = prio["symbol"].tolist()
+            p_sel = p_pick.selectbox("Priority Stock", prio_syms, label_visibility="collapsed", key=f"p_pick_{cur_wk}")
+            if p_chart.button("Chart", use_container_width=True, key=f"p_chart_{cur_wk}"):
+                _jump_to_stock(p_sel)
+            if p_modal.button("Scorecard", use_container_width=True, key=f"p_modal_{cur_wk}"):
+                show_fundamental_modal(p_sel)
+            missing_prio = [s for s in prio_syms if s not in cached_syms]
+            p_sync_lbl = f"Sync Priority ({len(missing_prio)})" if missing_prio else "Re-Sync Priority"
+            if p_sync.button(p_sync_lbl, use_container_width=True, key=f"p_sync_{cur_wk}"):
+                batch = missing_prio[:40] if missing_prio else prio_syms[:40]
+                with st.spinner(f"Fetching Screener.in ratings for {len(batch)} Priority stocks..."):
                     refresh_fundamentals_cache(batch, ttl_days=7, max_new_fetches=40, pause_sec=0.8)
                 st.cache_data.clear()
                 st.rerun()
 
-        st.subheader(f"Priority Setups — Buy/Buy Regime ({len(prio)})")
         if prio.empty:
             st.info("No stocks match the current filter in the Priority tier for this week.")
         else:
             _render_wrapped_table(prio)
 
-        st.subheader(f"Secondary Watch Candidates — Score 55 to 74 ({len(watch)})")
+        # Secondary Watch Section Header + Dedicated On-Demand Secondary Controls
+        w_hdr, w_pick, w_chart, w_modal, w_sync = st.columns([2.3, 1.5, 0.9, 1.0, 1.1])
+        w_hdr.subheader(f"Secondary Watch ({len(watch)})")
+        if not watch.empty:
+            watch_top = watch.head(100)
+            watch_syms = watch_top["symbol"].tolist()
+            w_sel = w_pick.selectbox("Secondary Stock", watch_syms, label_visibility="collapsed", key=f"w_pick_{cur_wk}")
+            if w_chart.button("Chart", use_container_width=True, key=f"w_chart_{cur_wk}"):
+                _jump_to_stock(w_sel)
+            if w_modal.button("Scorecard", use_container_width=True, key=f"w_modal_{cur_wk}"):
+                show_fundamental_modal(w_sel)
+            missing_watch = [s for s in watch_syms if s not in cached_syms]
+            w_sync_lbl = f"Sync Secondary ({len(missing_watch)})" if missing_watch else "Re-Sync Secondary"
+            if w_sync.button(w_sync_lbl, use_container_width=True, key=f"w_sync_{cur_wk}"):
+                batch = missing_watch[:50] if missing_watch else watch_syms[:50]
+                with st.spinner(f"Fetching Screener.in ratings for {len(batch)} Secondary stocks..."):
+                    refresh_fundamentals_cache(batch, ttl_days=7, max_new_fetches=50, pause_sec=0.8)
+                st.cache_data.clear()
+                st.rerun()
+
         if watch.empty:
             st.info("No stocks match the current filter in the Watch tier for this week.")
         else:
