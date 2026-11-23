@@ -1,6 +1,10 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
+import json
+import urllib.request
+import zipfile
 from pathlib import Path
+
 import duckdb
 import pandas as pd
 import plotly.graph_objects as go
@@ -15,34 +19,124 @@ from src.scanner.position_manager import HoldingProfile, evaluate_position_and_b
 ROOT = Path(__file__).resolve().parents[2]
 DB_FILE = ROOT / "data" / "scanner_state.duckdb"
 DAILY_DIR = ROOT / "data" / "parquet" / "daily_by_isin"
+EVENTS_FILE = ROOT / "data" / "parquet" / "phase_c_events.parquet"
 CONFIG_FILE = ROOT / "config" / "strategy_params.yaml"
 REPORT_FILE = ROOT / "reports" / "phase_c_empirical_summary.md"
 
 st.set_page_config(page_title="NSE Weekly Structure & Zone Engine", layout="wide")
 
 
+def _get_secret(key: str) -> str:
+    try:
+        return str(st.secrets.get(key, ""))
+    except Exception:
+        return ""
+
+
+def init_cloud_dashboard() -> None:
+    expected_pw = _get_secret("DASHBOARD_PASSWORD")
+    if expected_pw and not st.session_state.get("authenticated"):
+        st.title("NSE Weekly Structure & Zone Engine")
+        pw = st.text_input("Enter Dashboard Password", type="password")
+        if pw == expected_pw:
+            st.session_state["authenticated"] = True
+            st.rerun()
+        elif pw:
+            st.error("Incorrect password.")
+        st.stop()
+
+    gh_token = _get_secret("GITHUB_TOKEN")
+    if not gh_token:
+        return
+
+    def fetch_release_state() -> None:
+        api_url = "https://api.github.com/repos/SumitShrivastava979/nse-weekly-scanner/releases/tags/state-v1"
+        req = urllib.request.Request(
+            api_url,
+            headers={
+                "Authorization": f"Bearer {gh_token}",
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "nse-scanner-dashboard",
+            },
+        )
+        with urllib.request.urlopen(req) as resp:
+            release = json.loads(resp.read().decode())
+        asset = next(a for a in release["assets"] if a["name"] == "scanner_state.zip")
+
+        dl_req = urllib.request.Request(
+            asset["url"],
+            headers={
+                "Authorization": f"Bearer {gh_token}",
+                "Accept": "application/octet-stream",
+                "User-Agent": "nse-scanner-dashboard",
+            },
+        )
+        zip_path = ROOT / "scanner_state.zip"
+        with urllib.request.urlopen(dl_req) as resp, open(zip_path, "wb") as f:
+            while chunk := resp.read(1024 * 1024):
+                f.write(chunk)
+
+        with zipfile.ZipFile(zip_path) as z:
+            for info in z.infolist():
+                clean = info.filename.replace("\\", "/").lstrip("/")
+                if clean.endswith("/"):
+                    continue
+                target = ROOT / (clean if clean.startswith("data/") else f"data/{clean}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(z.read(info))
+        zip_path.unlink(missing_ok=True)
+
+    if not DB_FILE.exists():
+        with st.spinner("Syncing latest NSE EOD state from GitHub Release..."):
+            fetch_release_state()
+
+    if st.sidebar.button("Refresh Cloud EOD Data"):
+        with st.spinner("Downloading latest scanner_state.zip..."):
+            fetch_release_state()
+        st.cache_data.clear()
+        st.rerun()
+
+
+init_cloud_dashboard()
+
+
 @st.cache_data(ttl=300)
-def load_scan_tables() -> tuple[pd.DataFrame, pd.DataFrame]:
+def load_scan_tables() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     con = duckdb.connect(str(DB_FILE), read_only=True)
-    scan = con.execute("SELECT * FROM latest_scan").fetchdf()
     tables = set(con.execute("SHOW TABLES").fetchdf()["name"])
+    scan = con.execute("SELECT * FROM latest_scan").fetchdf()
     briefs = con.execute("SELECT * FROM latest_briefs").fetchdf() if "latest_briefs" in tables else pd.DataFrame()
+    hist = con.execute("SELECT * FROM scan_history ORDER BY week_start DESC, priority_score DESC").fetchdf() if "scan_history" in tables else pd.DataFrame()
     con.close()
-    return scan, briefs
+    return scan, briefs, hist
+
+
+@st.cache_data(ttl=600)
+def load_phase_c_history() -> pd.DataFrame:
+    if not EVENTS_FILE.exists():
+        return pd.DataFrame()
+    df = pd.read_parquet(EVENTS_FILE)
+    return df[df["direction"] == "BULLISH"].copy()
 
 
 def main() -> None:
     st.title("NSE Weekly Structure, Zone-Event & Position Engine")
     page = st.sidebar.radio(
         "Navigation",
-        ["1. Daily Command Center", "2. Stock Deep-Dive & Scenario Brief", "3. Watchlist & Position Manager", "4. Empirical Research Lab"],
+        [
+            "1. Daily Command Center",
+            "2. Stock Deep-Dive & Scenario Brief",
+            "3. Watchlist & Position Manager",
+            "4. Empirical Research Lab",
+            "5. Historical Signals Log",
+        ],
     )
 
     if not DB_FILE.exists():
-        st.warning("Run `python -m src.scanner.daily_scan` first to populate scanner_state.duckdb.")
+        st.warning("Run python -m src.scanner.daily_scan first to populate scanner_state.duckdb.")
         return
 
-    scan_df, briefs_df = load_scan_tables()
+    scan_df, briefs_df, hist_df = load_scan_tables()
 
     if page == "1. Daily Command Center":
         only_tradable = st.sidebar.checkbox("Operationally Tradable Only (EQ, >= Rs 1 Cr)", value=True)
@@ -64,7 +158,7 @@ def main() -> None:
 
     elif page == "2. Stock Deep-Dive & Scenario Brief":
         symbols = sorted(scan_df["symbol"].unique().tolist())
-        default_idx = symbols.index("MACPOWER") if "MACPOWER" in symbols else 0
+        default_idx = symbols.index("DATAPATTNS") if "DATAPATTNS" in symbols else (symbols.index("MACPOWER") if "MACPOWER" in symbols else 0)
         sel_sym = st.selectbox("Select NSE Stock", symbols, index=default_idx)
         row_meta = scan_df[scan_df["symbol"] == sel_sym].iloc[0]
         isin = row_meta["isin"]
@@ -150,14 +244,51 @@ def main() -> None:
                         [isin_val, sym_in, mode_in, in_pos, entry_px if entry_px > 0 else None, notes_in],
                     )
                     con.close()
-                    st.success(f"Saved {sym_in} ({isin_val}). Re-run `daily_scan` to refresh briefs.")
+                    st.success(f"Saved {sym_in} ({isin_val}). Re-run daily_scan to refresh briefs.")
 
     elif page == "4. Empirical Research Lab":
         st.subheader("Phase C Full-Universe NSE Empirical Validation Summary")
         if REPORT_FILE.exists():
             st.markdown(REPORT_FILE.read_text(encoding="utf-8"))
         else:
-            st.info("Run `python -m src.research.phase_c_matrix` to generate the report.")
+            st.info("Run python -m src.research.phase_c_matrix to generate the report.")
+
+    elif page == "5. Historical Signals Log":
+        st.subheader("Historical Priority Alerts & Bullish Zone-Event Archive")
+        latest_px = scan_df.set_index("isin")["close"].to_dict()
+
+        if not hist_df.empty:
+            st.markdown("#### Forward Cloud Scanner Ledger (scan_history, Score >= 75)")
+            h_view = hist_df.copy()
+            h_view["current_close"] = h_view["isin"].map(latest_px)
+            h_view["return_since_pct"] = ((h_view["current_close"] - h_view["close"]) / h_view["close"] * 100.0).round(2)
+            st.dataframe(h_view, use_container_width=True, hide_index=True)
+
+        ev_df = load_phase_c_history()
+        if not ev_df.empty:
+            st.markdown("#### Full Historical Bullish Events (phase_c_events.parquet)")
+            f1, f2, f3 = st.columns(3)
+            sym_q = f1.text_input("Filter Symbol (e.g., DATAPATTNS)").strip().upper()
+            wk_from = f2.text_input("Week Start From (YYYY-MM-DD)", value="2026-01-01").strip()
+            only_t1 = f3.checkbox("Tier-1 Buy/Buy Aligned Only", value=True)
+
+            sub = ev_df[ev_df["is_tradable"]]
+            if sym_q:
+                sub = sub[sub["symbol"].str.upper().str.contains(sym_q)]
+            if wk_from:
+                sub = sub[sub["week_start"].astype(str) >= wk_from]
+            if only_t1 and "tier_tag" in sub.columns:
+                sub = sub[sub["tier_tag"] == "TIER_1_ALIGNED"]
+
+            sub = sub.sort_values(["week_start", "symbol"], ascending=[False, True])
+            st.caption(f"Showing {len(sub):,} matching historical bullish events.")
+            st.dataframe(sub.head(500), use_container_width=True, hide_index=True)
+            st.download_button(
+                "Download Filtered History CSV",
+                data=sub.to_csv(index=False).encode("utf-8"),
+                file_name="nse_historical_signals.csv",
+                mime="text/csv",
+            )
 
 
 if __name__ == "__main__":

@@ -95,7 +95,7 @@ def _score_symbol(args: tuple[str, dict[str, Any], dict[str, Any], dict[str, Any
                 score = 80.0
                 setup_label = "CONFLUENCE_BASE"
             elif has_cnd and has_ret:
-                score = 72.0
+                score = 78.0
                 setup_label = "SUPPORT_RETEST + CANDLE"
             elif has_cnd:
                 score = 66.0
@@ -239,6 +239,43 @@ def run_full_scan() -> pd.DataFrame:
     briefs_df = pd.DataFrame(briefs) if briefs else pd.DataFrame()
 
     con.execute("CREATE OR REPLACE TABLE latest_scan AS SELECT * FROM scan_df")
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS scan_history (
+            isin VARCHAR,
+            symbol VARCHAR,
+            week_start VARCHAR,
+            week_end VARCHAR,
+            is_confirmed BOOLEAN,
+            is_tradable BOOLEAN,
+            liquidity_tier VARCHAR,
+            close DOUBLE,
+            setup_label VARCHAR,
+            priority_score DOUBLE,
+            events_str VARCHAR,
+            obstacle_above VARCHAR,
+            floor_below VARCHAR,
+            bucket VARCHAR,
+            logged_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (isin, week_start)
+        );
+        """
+    )
+    con.execute(
+        """
+        INSERT OR REPLACE INTO scan_history (
+            isin, symbol, week_start, week_end, is_confirmed, is_tradable,
+            liquidity_tier, close, setup_label, priority_score, events_str,
+            obstacle_above, floor_below, bucket
+        )
+        SELECT
+            isin, symbol, week_start, week_end, is_confirmed, is_tradable,
+            liquidity_tier, close, setup_label, priority_score, events_str,
+            obstacle_above, floor_below, bucket
+        FROM scan_df
+        WHERE priority_score >= 75.0
+        """
+    )
     if not briefs_df.empty:
         con.execute("CREATE OR REPLACE TABLE latest_briefs AS SELECT * FROM briefs_df")
     con.close()
