@@ -1,8 +1,10 @@
 ﻿from __future__ import annotations
 
+import html
+import json
 import os
 import smtplib
-import urllib.parse
+import urllib.error
 import urllib.request
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -31,19 +33,41 @@ ACTIONABLE_BRIEF_TYPES = {
 }
 
 
-def _send_whatsapp_callmebot(text: str) -> None:
-    phone = os.getenv("WHATSAPP_PHONE", "").strip()
-    apikey = os.getenv("CALLMEBOT_APIKEY", "").strip()
-    if not phone or not apikey:
+def _send_telegram(text: str) -> None:
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        print("Telegram credentials missing; skipping Telegram alert.")
         return
-    try:
-        encoded = urllib.parse.quote(text)
-        url = f"https://api.callmebot.com/whatsapp.php?phone={phone}&text={encoded}&apikey={apikey}"
-        req = urllib.request.Request(url, headers={"User-Agent": "nse-scanner-notifier"})
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            print(f"WhatsApp notification dispatched (HTTP {resp.status}).")
-    except Exception as exc:
-        print(f"WhatsApp notification skipped/failed: {exc}")
+
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    chunks = [text[i : i + 4000] for i in range(0, len(text), 4000)]
+
+    for chunk in chunks:
+        payload = json.dumps(
+            {
+                "chat_id": chat_id,
+                "text": chunk,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                print(f"Telegram notification dispatched (HTTP {resp.status}).")
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="ignore")
+            print(f"Telegram HTTP error {exc.code}: {err_body}")
+            break
+        except Exception as exc:
+            print(f"Telegram notification skipped/failed: {exc}")
+            break
 
 
 def send_deduplicated_digest(dry_run: bool = False) -> None:
@@ -81,15 +105,20 @@ def send_deduplicated_digest(dry_run: bool = False) -> None:
     subject = f"[NSE Scanner] {len(new_rows)} Primary Setups | {len(actionable_briefs)} Position Alerts ({latest_dt})"
 
     html_parts = [f"<h3>NSE Weekly Structure & Position Engine ({latest_dt})</h3>"]
-    wa_lines = [f"*NSE Scanner ({latest_dt})*"]
+    tg_lines = [f"<b>NSE Scanner ({html.escape(str(latest_dt))})</b>"]
 
     if not actionable_briefs.empty:
         html_parts.append("<h4>Active Holdings & Exited Re-Entry Alerts</h4>")
         b_cols = [c for c in ["symbol", "status", "action", "urgency", "close", "stop_loss", "target_1", "rationale"] if c in actionable_briefs.columns]
         html_parts.append(actionable_briefs[b_cols].to_html(index=False))
-        wa_lines.append("\n*Position Alerts:*")
+        tg_lines.append("\n<b>Position Alerts:</b>")
         for _, br in actionable_briefs.iterrows():
-            wa_lines.append(f"- {br['symbol']}: {br['action']} @ {br['close']} (SL {br.get('stop_loss', '-')}, T1 {br.get('target_1', '-')})")
+            sym = html.escape(str(br["symbol"]))
+            act = html.escape(str(br["action"]))
+            cls = html.escape(str(br["close"]))
+            sl = html.escape(str(br.get("stop_loss", "-")))
+            t1 = html.escape(str(br.get("target_1", "-")))
+            tg_lines.append(f"• <b>{sym}</b>: {act} @ {cls} (SL {sl}, T1 {t1})")
 
     if new_rows:
         df_new = pd.DataFrame([r for _, r in new_rows])
@@ -97,12 +126,16 @@ def send_deduplicated_digest(dry_run: bool = False) -> None:
         cols = [c for c in cols if c in df_new.columns]
         html_parts.append("<h4>New Primary Setups (Score >= 73.0)</h4>")
         html_parts.append(df_new[cols].head(25).to_html(index=False))
-        wa_lines.append("\n*Primary Setups (>=73):*")
-        for _, sr in df_new.head(10).iterrows():
-            wa_lines.append(f"- {sr['symbol']} ({sr['priority_score']}): {sr['setup_label']} @ {sr['close']}")
+        tg_lines.append("\n<b>Primary Setups (&gt;=73):</b>")
+        for _, sr in df_new.head(15).iterrows():
+            sym = html.escape(str(sr["symbol"]))
+            score = html.escape(str(sr["priority_score"]))
+            setup = html.escape(str(sr["setup_label"]))
+            cls = html.escape(str(sr["close"]))
+            tg_lines.append(f"• <b>{sym}</b> ({score}): {setup} @ {cls}")
 
     body_html = "\n".join(html_parts)
-    wa_text = "\n".join(wa_lines)
+    tg_text = "\n".join(tg_lines)
 
     sender = os.getenv("SCANNER_GMAIL_USER", "")
     app_pw = os.getenv("SCANNER_GMAIL_APP_PASSWORD", "")
@@ -124,7 +157,7 @@ def send_deduplicated_digest(dry_run: bool = False) -> None:
         server.login(sender, app_pw)
         server.sendmail(sender, [recipient], msg.as_string())
 
-    _send_whatsapp_callmebot(wa_text)
+    _send_telegram(tg_text)
 
     for akey, r in new_rows:
         con.execute(
