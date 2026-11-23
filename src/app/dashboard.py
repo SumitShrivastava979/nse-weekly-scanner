@@ -20,6 +20,8 @@ import yaml
 
 from src.core.structure_engine import build_market_structure
 from src.core.zone_registry import build_zone_history
+from src.data.screener_fundamentals import CACHE_FILE as FUND_CACHE_FILE
+from src.data.screener_fundamentals import refresh_fundamentals_cache
 from src.scanner.event_engine import detect_events
 from src.scanner.position_manager import HoldingProfile, evaluate_position_and_brief
 
@@ -117,6 +119,13 @@ def load_scan_tables() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     return scan, briefs, hist
 
 
+@st.cache_data(ttl=300)
+def load_fundamentals_df() -> pd.DataFrame:
+    if not FUND_CACHE_FILE.exists():
+        return pd.DataFrame(columns=["symbol", "fund_rating", "fund_score"])
+    return pd.read_parquet(FUND_CACHE_FILE)
+
+
 @st.cache_data(ttl=600)
 def load_phase_c_history() -> pd.DataFrame:
     if not EVENTS_FILE.exists():
@@ -129,6 +138,100 @@ def _jump_to_stock(symbol: str) -> None:
     st.session_state["selected_symbol"] = symbol
     st.session_state["nav_page"] = "2. Stock Deep-Dive & Scenario Brief"
     st.rerun()
+
+
+def _fmt_cr(val: object) -> str:
+    if val is None or pd.isna(val):
+        return "N/A"
+    return f"₹{float(val):,.1f} Cr"
+
+
+@st.dialog("Screener.in Fundamental Scorecard", width="large")
+def show_fundamental_modal(symbol: str) -> None:
+    fund_df = load_fundamentals_df()
+    match = fund_df[fund_df["symbol"] == symbol] if not fund_df.empty else pd.DataFrame()
+
+    if match.empty:
+        with st.spinner(f"Fetching live Screener.in data for {symbol}..."):
+            updated = refresh_fundamentals_cache([symbol], ttl_days=7, max_new_fetches=1, pause_sec=0.0)
+            st.cache_data.clear()
+            match = updated[updated["symbol"] == symbol] if not updated.empty else pd.DataFrame()
+
+    if match.empty:
+        st.warning(f"Could not retrieve Screener.in fundamentals for **{symbol}**.")
+        return
+
+    r = match.iloc[0]
+    rating = str(r.get("fund_rating", "N/A"))
+    score = float(r.get("fund_score", 0.0))
+    scope = str(r.get("scope", "consolidated")).title()
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Overall Rating", rating)
+    c2.metric("Fundamental Score", f"{score:.1f} / 10")
+    c3.metric("ROCE %", f"{r['roce_pct']:.1f}%" if pd.notna(r.get("roce_pct")) else "N/A")
+    c4.metric("Stock P/E", f"{r['stock_pe']:.1f}" if pd.notna(r.get("stock_pe")) else "N/A")
+
+    st.divider()
+
+    fy_ok = bool(r.get("fy_higher"))
+    yoy_ok = bool(r.get("yoy_q_higher"))
+    qoq_ok = bool(r.get("qoq_q_higher"))
+    de_val = r.get("debt_to_equity")
+    cur_px = r.get("cur_price")
+    iv_val = r.get("intrinsic_value")
+
+    de_status = (
+        f"✅ Low ({de_val:.2f})" if pd.notna(de_val) and de_val <= 0.5
+        else (f"⚠️ Moderate ({de_val:.2f})" if pd.notna(de_val) and de_val <= 1.0
+        else (f"❌ High ({de_val:.2f})" if pd.notna(de_val) else "N/A"))
+    )
+
+    if pd.notna(cur_px) and pd.notna(iv_val) and iv_val > 0:
+        disc_pct = (iv_val - cur_px) / iv_val * 100.0
+        if cur_px <= iv_val:
+            iv_status = f"✅ Below IV (+{disc_pct:.0f}% margin)"
+        elif cur_px <= iv_val * 1.15:
+            iv_status = f"⚠️ Near IV ({abs(disc_pct):.0f}% above)"
+        else:
+            iv_status = f"❌ Above IV ({abs(disc_pct):.0f}% premium)"
+    else:
+        iv_status = "N/A"
+
+    rows = [
+        {
+            "Criterion": "1. Current FY / TTM Profit > Prev FY Profit (3 pts)",
+            "Status": "✅ Pass" if fy_ok else "❌ Fail",
+            "Current": f"{r.get('curr_fy_label', '')}: {_fmt_cr(r.get('curr_fy_np'))}",
+            "Comparison": f"{r.get('prev_fy_label', '')}: {_fmt_cr(r.get('prev_fy_np'))}",
+        },
+        {
+            "Criterion": "2. Latest QE Profit > Same QE Last Year (3 pts)",
+            "Status": "✅ Pass" if yoy_ok else "❌ Fail",
+            "Current": f"{r.get('latest_q_label', '')}: {_fmt_cr(r.get('latest_q_np'))}",
+            "Comparison": f"{r.get('yoy_q_label', '')}: {_fmt_cr(r.get('yoy_q_np'))}",
+        },
+        {
+            "Criterion": "3. Debt-to-Equity Ratio (2 pts)",
+            "Status": de_status,
+            "Current": f"D/E = {de_val:.2f}" if pd.notna(de_val) else "N/A",
+            "Comparison": "Target <= 0.50",
+        },
+        {
+            "Criterion": "4. Latest QE Profit > Immediate Prev QE (1 pt)",
+            "Status": "✅ Pass" if qoq_ok else "❌ Fail",
+            "Current": f"{r.get('latest_q_label', '')}: {_fmt_cr(r.get('latest_q_np'))}",
+            "Comparison": f"{r.get('prev_q_label', '')}: {_fmt_cr(r.get('prev_q_np'))}",
+        },
+        {
+            "Criterion": "5. Price vs. Graham Intrinsic Value (1 pt)",
+            "Status": iv_status,
+            "Current": f"Price: ₹{cur_px:,.2f}" if pd.notna(cur_px) else "N/A",
+            "Comparison": f"Intrinsic Val: ₹{iv_val:,.2f}" if pd.notna(iv_val) else "N/A",
+        },
+    ]
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    st.caption(f"Source: Screener.in ({scope})  |  [Open on Screener.in](https://www.screener.in/company/{symbol}/)")
 
 
 def render_weekly_chart(isin: str, symbol: str, height: int = 540) -> None:
@@ -155,6 +258,8 @@ def render_weekly_chart(isin: str, symbol: str, height: int = 540) -> None:
         st.write(f"**Floor Below #2:** {brief['floor_below_2']}")
         st.success(f"**Bull Trigger:** {brief['bullish_scenario']}")
         st.error(f"**Bear Invalidation:** {brief['bearish_scenario']}")
+        if st.button(f"View {symbol} Fundamental Scorecard", use_container_width=True):
+            show_fundamental_modal(symbol)
 
     with col_a:
         plot_df = struct.tail(120).copy()
@@ -183,11 +288,22 @@ def render_weekly_chart(isin: str, symbol: str, height: int = 540) -> None:
         st.plotly_chart(fig, use_container_width=True)
 
 
+def _attach_fundamentals(df: pd.DataFrame, fund_df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    if fund_df.empty:
+        out["fund_rating"] = "—"
+        return out
+    rating_map = fund_df.set_index("symbol")["fund_rating"].to_dict()
+    out["fund_rating"] = out["symbol"].map(rating_map).fillna("—")
+    return out
+
+
 def _format_scan_table(df: pd.DataFrame, table_key: str) -> None:
     display_cols = [
         "symbol",
         "setup_label",
         "priority_score",
+        "fund_rating",
         "close",
         "obstacle_above",
         "floor_below",
@@ -212,6 +328,7 @@ def _format_scan_table(df: pd.DataFrame, table_key: str) -> None:
             "symbol": st.column_config.TextColumn("Symbol", width="small"),
             "setup_label": st.column_config.TextColumn("Setup", width="medium"),
             "priority_score": st.column_config.ProgressColumn("Pattern Score", min_value=0, max_value=100, format="%.0f"),
+            "fund_rating": st.column_config.TextColumn("Fundamentals", width="small"),
             "close": st.column_config.NumberColumn("Close (₹)", format="₹%.2f"),
             "obstacle_above": st.column_config.TextColumn("Obstacle Above", width="medium"),
             "floor_below": st.column_config.TextColumn("Floor Below", width="medium"),
@@ -249,6 +366,7 @@ def main() -> None:
         return
 
     scan_df, briefs_df, hist_df = load_scan_tables()
+    fund_df = load_fundamentals_df()
 
     if page == "1. Daily Command Center":
         only_tradable = st.sidebar.checkbox("Operationally Tradable Only (EQ, >= Rs 1 Cr)", value=True)
@@ -263,7 +381,6 @@ def main() -> None:
         cur_wk = st.session_state["selected_week"]
         wk_idx = all_weeks.index(cur_wk) if cur_wk in all_weeks else len(all_weeks) - 1
 
-        # Week Navigator Bar: Prev Week | Calendar Picker | Next Week | Latest
         nav1, nav2, nav3, nav4 = st.columns([1.1, 2.2, 1.1, 1.1])
         with nav1:
             if st.button("◀ Prev Week", disabled=(wk_idx <= 0), use_container_width=True):
@@ -279,7 +396,6 @@ def main() -> None:
             )
             snapped_monday = (picked_date - dt.timedelta(days=picked_date.weekday())).isoformat()
             if snapped_monday != cur_wk and all_weeks:
-                # Snap to exact Monday week or nearest available scanned week
                 target_wk = snapped_monday if snapped_monday in all_weeks else min(
                     all_weeks, key=lambda w: abs((dt.date.fromisoformat(w) - dt.date.fromisoformat(snapped_monday)).days)
                 )
@@ -304,6 +420,7 @@ def main() -> None:
                 active_df["st_regime"] = "Buy/Buy"
 
         df = active_df[active_df["is_tradable"]].copy() if only_tradable else active_df.copy()
+        df = _attach_fundamentals(df, fund_df)
 
         wk_end = str(df["week_end"].iloc[0]) if not df.empty else cur_wk
         wk_conf = bool(df["is_confirmed"].iloc[0]) if not df.empty else True
@@ -311,7 +428,7 @@ def main() -> None:
         st.caption(
             f"**{mode_tag}**  |  **Week:** {cur_wk} to {wk_end}  |  "
             f"**Candle Status:** {'Confirmed Close' if wk_conf else 'Developing Mid-Week'}  |  "
-            f"*Click any stock row below to open its full chart & scenario brief.*"
+            f"*Click any row to open its full chart & scenario brief.*"
         )
 
         c1, c2, c3, c4 = st.columns(4)
@@ -322,15 +439,18 @@ def main() -> None:
 
         st.divider()
 
-        f1, f2, f3 = st.columns([2, 1.5, 1.5])
+        f1, f2, f3, f4 = st.columns([1.8, 1.4, 1.3, 1.3])
         active_setups = sorted([s for s in df[df["priority_score"] >= 55.0]["setup_label"].unique() if s != "NONE"])
         sel_setups = f1.multiselect("Filter by Setup Type", active_setups, default=[])
+        sel_funds = f2.multiselect("Filter by Fundamentals", ["Excellent", "Good", "Fair", "Weak", "—"], default=[])
         tiers = sorted(df["liquidity_tier"].dropna().unique().tolist())
-        sel_tiers = f2.multiselect("Filter by Liquidity Tier", tiers, default=[])
-        sym_search = f3.text_input("Quick Symbol Search").strip().upper()
+        sel_tiers = f3.multiselect("Filter by Liquidity Tier", tiers, default=[])
+        sym_search = f4.text_input("Quick Symbol Search").strip().upper()
 
         if sel_setups:
             df = df[df["setup_label"].isin(sel_setups)]
+        if sel_funds:
+            df = df[df["fund_rating"].isin(sel_funds)]
         if sel_tiers:
             df = df[df["liquidity_tier"].isin(sel_tiers)]
         if sym_search:
@@ -346,6 +466,20 @@ def main() -> None:
         watch = df[(df["priority_score"] >= 55.0) & (df["priority_score"] < 75.0)].sort_values(
             ["priority_score", "median_turnover_cr"], ascending=[False, False]
         )
+
+        # Compact Fundamental Modal Launcher right between Priority and Watchlist
+        cand_list = pd.concat([prio, watch], ignore_index=True)["symbol"].unique().tolist()
+        if cand_list:
+            m1, m2 = st.columns([2.5, 1.2])
+            modal_sym = m1.selectbox(
+                "Inspect Screener.in Fundamental Breakdown (Modal)",
+                cand_list,
+                label_visibility="collapsed",
+                key=f"modal_pick_{cur_wk}",
+            )
+            if m2.button("Inspect Fundamentals", use_container_width=True, key=f"modal_btn_{cur_wk}"):
+                show_fundamental_modal(modal_sym)
+
         st.subheader(f"Secondary Watch Candidates — Score 55 to 74 ({len(watch)})")
         if watch.empty:
             st.info("No stocks match the current filter in the Watch tier for this week.")

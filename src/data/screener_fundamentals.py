@@ -76,7 +76,11 @@ def fetch_screener_symbol(symbol: str, session: requests.Session | None = None) 
                 continue
             cand = BeautifulSoup(resp.text, "html.parser")
             _, q_test = _parse_table_row(cand, "quarters", "Net Profit")
-            if len([v for v in q_test if v is not None]) >= 2:
+            has_ratios = any(
+                li.select_one(".number") and _to_float(li.select_one(".number").get_text(strip=True)) is not None
+                for li in cand.select("#top-ratios li")
+            )
+            if len([v for v in q_test if v is not None]) >= 2 and has_ratios:
                 soup = cand
                 used_scope = scope
                 break
