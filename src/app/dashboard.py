@@ -431,7 +431,7 @@ def _render_wrapped_table(df: pd.DataFrame) -> None:
             f"<tr>"
             f"<td><span class='sym-cell'>{sym}</span><span class='tier-sub'>{tier}</span></td>"
             f"<td><span class='setup-pill'>{setup}</span></td>"
-            f"<td><div class='score-wrap'><div class='score-track'><div class='score-fill' style='width:{min(100, sc):.0f}%;background:{bar_col};'></div></div><span class='score-num' style='color:{bar_col};'>{sc:.0f}</span></div></td>"
+            f"<td><div class='score-wrap'><div class='score-track'><div class='score-fill' style='width:{min(100, sc):.0f}%;background:{bar_col};'></div></div><span class='score-num' style='color:{bar_col};'>{sc:.1f}</span></div></td>"
             f"<td>{fund_html}</td>"
             f"<td class='num-cell'>{close_px}</td>"
             f"<td class='lvl-cell'>{obs}</td>"

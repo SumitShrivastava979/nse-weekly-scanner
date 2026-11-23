@@ -460,7 +460,7 @@ def run_full_scan() -> pd.DataFrame:
     print(f"\nScan Complete | Total Scanned: {len(scan_df)} | Primary (>=73): {len(trad_prio)} | Secondary Watch (68.5-72.9): {len(trad_watch)}")
     if not trad_prio.empty:
         cols = ["symbol", "close", "setup_label", "priority_score", "hm_rsi9", "median_turnover_cr", "obstacle_above"]
-        print("\n--- Top 20 Primary Setups (>= 76) ---")
+        print("\n--- Top 20 Primary Setups (>= 73) ---")
         print(trad_prio[cols].head(20).to_string(index=False))
 
     return scan_df
