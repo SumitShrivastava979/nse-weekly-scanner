@@ -35,11 +35,13 @@ jobs:
       - name: Run EOD Updater & Full Scan
         run: python -u -m src.data.daily_updater
 
-      - name: Send Deduplicated Gmail Digest
+      - name: Send Deduplicated Gmail & Telegram Digest
         env:
           SCANNER_GMAIL_USER: ${{ secrets.SCANNER_GMAIL_USER }}
           SCANNER_GMAIL_APP_PASSWORD: ${{ secrets.SCANNER_GMAIL_APP_PASSWORD }}
           SCANNER_RECIPIENT_EMAIL: ${{ secrets.SCANNER_RECIPIENT_EMAIL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python -u -m src.notify.email_digest
 
       - name: Upload updated state back to Release
