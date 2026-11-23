@@ -80,7 +80,7 @@ def compute_granular_score(
     w_bull = bool(row.get("hm_bull_zone", False))
     w_white = bool(row.get("hm_early_white", False))
     w_cross = bool(row.get("hm_bull_cross", False))
-    if pd.isna(w_rsi9) or w_rsi9 >= 76.0 or not (w_bull or w_white or w_cross):
+    if pd.isna(w_rsi9) or w_rsi9 >= 76.0 or not (w_bull or w_rsi9 > 50.0 or w_white or w_cross):
         return 0.0, "NONE"
 
     # Gate 4: Minimum overhead room (avoid buying directly into an immediate resistance ceiling)
@@ -167,7 +167,7 @@ def compute_granular_score(
     p3_struct = min(28.0, p3_trig + p3_room + p3_deliv)
 
     # --- PILLAR 4: Hilega-Milega Multi-TF (25 pts: Weekly 16 + Monthly 5 + Daily 4) ---
-    p4_w = 16.0 if w_bull else (12.0 if (w_cross or w_white) else 0.0)
+    p4_w = 16.0 if w_bull else (13.0 if w_rsi9 > 50.0 else (11.0 if (w_cross or w_white) else 0.0))
 
     m_rsi9 = row.get("m_hm_rsi9", np.nan)
     m_bull = bool(row.get("m_hm_bull_zone", False))
