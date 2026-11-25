@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import html
 import json
@@ -91,18 +91,23 @@ def send_deduplicated_digest(dry_run: bool = False) -> None:
         if force_resend or akey not in sent_keys:
             new_rows.append((akey, r))
 
-    actionable_briefs = (
-        briefs_df[briefs_df["action"].isin(ACTIONABLE_BRIEF_TYPES)]
-        if (not briefs_df.empty and "action" in briefs_df.columns)
-        else pd.DataFrame()
-    )
+    latest_dt = scan_df["week_end"].max() if not scan_df.empty else "Latest"
 
-    if not new_rows and actionable_briefs.empty:
+    new_brief_rows = []
+    if not briefs_df.empty and "action" in briefs_df.columns:
+        cand_briefs = briefs_df[briefs_df["action"].isin(ACTIONABLE_BRIEF_TYPES)]
+        for _, br in cand_briefs.iterrows():
+            b_dt = br.get("week_end", br.get("as_of_date", latest_dt))
+            bkey = f"BRIEF|{br['symbol']}|{b_dt}|{br['action']}"
+            if force_resend or bkey not in sent_keys:
+                new_brief_rows.append((bkey, br))
+
+    if not new_rows and not new_brief_rows:
         print("No new unsent Priority alerts (>=73) or Holdings/Re-Entry triggers today.")
         con.close()
         return
 
-    latest_dt = scan_df["week_end"].max() if not scan_df.empty else "Latest"
+    actionable_briefs = pd.DataFrame([br for _, br in new_brief_rows]) if new_brief_rows else pd.DataFrame()
     subject = f"[NSE Scanner] {len(new_rows)} Primary Setups | {len(actionable_briefs)} Position Alerts ({latest_dt})"
 
     html_parts = [f"<h3>NSE Weekly Structure & Position Engine ({latest_dt})</h3>"]
@@ -165,8 +170,13 @@ def send_deduplicated_digest(dry_run: bool = False) -> None:
             "INSERT OR IGNORE INTO sent_alerts (alert_key, symbol, bucket) VALUES (?, ?, ?)",
             [akey, str(r["symbol"]), str(r["bucket"])],
         )
+    for bkey, br in new_brief_rows:
+        con.execute(
+            "INSERT OR IGNORE INTO sent_alerts (alert_key, symbol, bucket) VALUES (?, ?, ?)",
+            [bkey, str(br["symbol"]), "POSITION_BRIEF"],
+        )
     con.close()
-    print(f"Sent Gmail & Telegram digest to {recipient} ({len(new_rows)} alerts processed; force_resend={force_resend}).")
+    print(f"Sent Gmail & Telegram digest to {recipient} ({len(new_rows)} setups, {len(new_brief_rows)} briefs; force_resend={force_resend}).")
 
 
 if __name__ == "__main__":
