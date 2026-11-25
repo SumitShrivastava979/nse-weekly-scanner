@@ -1,0 +1,15 @@
+name: Keep Streamlit App Awake
+
+on:
+  schedule:
+    - cron: '0 */12 * * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Streamlit App
+        run: |
+          curl -sL -o /dev/null https://nseweeklyscanner.streamlit.app/_stcore/health || true
+          curl -sL -o /dev/null https://nseweeklyscanner.streamlit.app/ || true
