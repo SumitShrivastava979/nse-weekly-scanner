@@ -2,14 +2,29 @@ name: Keep Streamlit App Awake
 
 on:
   schedule:
-    - cron: '0 */12 * * *'
-  workflow_dispatch:
+    - cron: '0 2,14 * * *'   # Runs twice daily (7:30 AM & 7:30 PM IST)
+  workflow_dispatch:          # Lets you click "Run workflow" manually
 
 jobs:
-  ping:
+  wake-app:
     runs-on: ubuntu-latest
     steps:
-      - name: Ping Streamlit App
+      - name: Open Streamlit App in Headless Browser
         run: |
-          curl -sL -o /dev/null https://nseweeklyscanner.streamlit.app/_stcore/health || true
-          curl -sL -o /dev/null https://nseweeklyscanner.streamlit.app/ || true
+          pip install playwright
+          playwright install chromium
+          python -c "
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              page = browser.new_page()
+              page.goto('https://nseweeklyscanner.streamlit.app/', timeout=60000)
+              page.wait_for_timeout(5000)
+              btn = page.locator('button:has-text(\"get this app back up\")')
+              if btn.count() > 0:
+                  btn.click()
+                  page.wait_for_timeout(20000)
+              else:
+                  page.wait_for_timeout(10000)
+              browser.close()
+          "
