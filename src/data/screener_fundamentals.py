@@ -236,9 +236,21 @@ def fetch_screener_symbol(symbol: str, session: requests.Session | None = None) 
     roce = ratios.get("ROCE")
     if roce is None:
         roce = ratios.get("ROCE %")
-    if roce is None:
-        _, roce_vals = _parse_table_row(soup, "ratios", "ROCE")
-        roce = next((v for v in reversed(roce_vals) if v is not None), None)
+    roce_headers, roce_vals = _parse_table_row(soup, "ratios", "ROCE")
+    roce_annual = (
+        [v for h, v in zip(roce_headers, roce_vals) if v is not None and h.upper() != "TTM"]
+        if roce_headers
+        else [v for v in roce_vals if v is not None]
+    )
+    if not roce_annual:
+        roce_annual = [v for v in roce_vals if v is not None]
+    if roce is None and roce_annual:
+        roce = roce_annual[-1]
+    roce_5y_avg = (
+        round(sum(roce_annual[-5:]) / len(roce_annual[-5:]), 2)
+        if roce_annual
+        else roce
+    )
     roe = ratios.get("ROE")
     mcap_cr = ratios.get("Market Cap")
 
@@ -246,10 +258,26 @@ def fetch_screener_symbol(symbol: str, session: requests.Session | None = None) 
     profit_cagr_3y = next((cagr_map[k] for k in ("3 years", "3 yrs", "3y") if k in cagr_map), None)
     profit_cagr_5y = next((cagr_map[k] for k in ("5 years", "5 yrs", "5y") if k in cagr_map), None)
 
-    intrinsic_val = ratios.get("Intrinsic Value")
-    if intrinsic_val is None and cur_price and stock_pe and book_val and stock_pe > 0 and book_val > 0:
-        ttm_eps = cur_price / stock_pe
-        intrinsic_val = round(math.sqrt(22.5 * ttm_eps * book_val), 2)
+    sales_cagr_map = _parse_ranges_table(soup, "Compounded Sales Growth")
+    sales_cagr_3y = next((sales_cagr_map[k] for k in ("3 years", "3 yrs", "3y") if k in sales_cagr_map), None)
+    sales_cagr_5y = next((sales_cagr_map[k] for k in ("5 years", "5 yrs", "5y") if k in sales_cagr_map), None)
+
+    scraped_iv = ratios.get("Intrinsic Value")
+    intrinsic_val = scraped_iv if (scraped_iv is not None and scraped_iv > 0) else None
+    ttm_eps = (
+        (cur_price / stock_pe)
+        if (cur_price is not None and stock_pe is not None and stock_pe > 0)
+        else None
+    )
+    classic_graham_iv: float | None = None
+    if ttm_eps is not None and ttm_eps > 0 and book_val is not None and book_val > 0:
+        classic_graham_iv = round(math.sqrt(22.5 * ttm_eps * book_val), 2)
+        if intrinsic_val is None:
+            growth = sales_cagr_5y if sales_cagr_5y is not None else (sales_cagr_3y if sales_cagr_3y is not None else 10.0)
+            roce_eff = roce_5y_avg if roce_5y_avg is not None else (roce if roce is not None else 12.0)
+            max_pe = min(max(growth * 1.5, 8.0), 100.0)
+            max_pbv = min(max(roce_eff / 8.0, 1.0), 10.0)
+            intrinsic_val = round(math.sqrt(ttm_eps * max_pe * book_val * max_pbv), 2)
 
     # 1. Annual Net Profit (FY vs Prev FY)
     pl_headers, pl_vals = _parse_table_row(soup, "profit-loss", "Net Profit")
@@ -326,12 +354,16 @@ def fetch_screener_symbol(symbol: str, session: requests.Session | None = None) 
         "debt_to_equity": debt_to_equity,
         "cur_price": cur_price,
         "intrinsic_value": intrinsic_val,
+        "classic_graham_iv": classic_graham_iv,
         "price_below_iv": scored["price_below_iv"],
         "stock_pe": stock_pe,
         "book_value": book_val,
         "roce_pct": roce,
+        "roce_5y_avg": roce_5y_avg,
         "roe_pct": roe,
         "mcap_cr": mcap_cr,
+        "sales_cagr_3y": sales_cagr_3y,
+        "sales_cagr_5y": sales_cagr_5y,
         "profit_cagr_3y": profit_cagr_3y,
         "profit_cagr_5y": profit_cagr_5y,
         "best_profit_cagr": scored["best_profit_cagr"],

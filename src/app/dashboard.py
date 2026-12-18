@@ -455,9 +455,9 @@ def _render_fundamental_scorecard_body(symbol: str) -> None:
 
     pe_txt = f"P/E {float(pe_val):.1f}" if pd.notna(pe_val) and float(pe_val) > 0 else "P/E N/A"
     iv_txt = (
-        f"Px ₹{float(cur_px):,.1f} vs IV ₹{float(iv_val):,.1f}"
+        f"Px ₹{float(cur_px):,.1f} vs Screener IV ₹{float(iv_val):,.1f}"
         if pd.notna(cur_px) and pd.notna(iv_val) and float(iv_val) > 0
-        else "IV N/A"
+        else "Screener IV N/A"
     )
     val_status = (
         "✅ Attractive" if val_pts == 1.5
