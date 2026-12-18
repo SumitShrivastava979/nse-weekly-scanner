@@ -4,6 +4,7 @@ import datetime as dt
 import difflib
 import html
 import json
+import re
 import sys
 import urllib.request
 import zipfile
@@ -140,6 +141,67 @@ def _inject_custom_css() -> None:
         .fund-na { color: #64748B; font-size: 11.5px; }
         .num-cell { text-align: right; font-variant-numeric: tabular-nums; }
         .lvl-cell { font-size: 11.5px; color: #C4D0DF; }
+        .dd-kpi-grid {
+            display: grid;
+            grid-template-columns: repeat(5, minmax(0, 1fr));
+            gap: 10px;
+            margin: 0.5rem 0 0.85rem 0;
+        }
+        @media (max-width: 980px) {
+            .dd-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        }
+        .dd-card {
+            background: #1B2230;
+            border: 1px solid #2A3447;
+            border-radius: 8px;
+            padding: 10px 12px;
+        }
+        .dd-card-label {
+            font-size: 11px;
+            color: #9FB0C7;
+            font-weight: 600;
+            margin-bottom: 4px;
+            text-transform: uppercase;
+            letter-spacing: 0.03em;
+        }
+        .dd-card-val {
+            font-size: 16px;
+            font-weight: 700;
+            color: #EEF2F6;
+            line-height: 1.25;
+            word-break: break-word;
+        }
+        .dd-card-sub {
+            font-size: 11.5px;
+            color: #9FB0C7;
+            margin-top: 3px;
+            line-height: 1.3;
+            word-break: break-word;
+        }
+        .dd-plan-box {
+            background: #181F2C;
+            border: 1px solid #2A3447;
+            border-radius: 8px;
+            padding: 12px 14px;
+            margin-bottom: 0.85rem;
+            font-size: 13px;
+            line-height: 1.45;
+            color: #DCE4EE;
+        }
+        .dd-pill-wrap { display: flex; flex-wrap: wrap; gap: 7px; margin: 0.3rem 0 0.9rem 0; }
+        .dd-pill {
+            display: inline-block;
+            padding: 4px 10px;
+            border-radius: 999px;
+            font-size: 12px;
+            font-weight: 600;
+            background: #20293A;
+            color: #DCE4EE;
+            border: 1px solid #2E3A50;
+        }
+        .dd-pill-bull { background: rgba(94, 158, 132, 0.16); color: #8DD1B4; border-color: rgba(126, 196, 166, 0.32); }
+        .dd-pill-bear { background: rgba(181, 101, 101, 0.18); color: #E09B9B; border-color: rgba(201, 130, 130, 0.32); }
+        .dd-pill-warn { background: rgba(194, 155, 82, 0.16); color: #DFBE7E; border-color: rgba(212, 178, 112, 0.32); }
         </style>
         """,
         unsafe_allow_html=True,
@@ -369,6 +431,248 @@ def show_fundamental_modal(symbol: str) -> None:
     _render_fundamental_scorecard_body(symbol)
 
 
+_EVENT_LABELS = {
+    "STRICT_ENGULF": "Strict Bullish Engulfing",
+    "PARTIAL_ENGULF": "Partial Bullish Engulfing",
+    "NEAR_ENGULF": "Near Bullish Engulfing",
+    "MORNING_STAR": "Morning Star",
+    "NEAR_MORNING_STAR": "Near Morning Star",
+    "SHAKEOUT_RECLAIM": "Failed Breakdown Reclaim",
+    "SHAKEOUT_REENTRY": "Shakeout Re-entry",
+    "SUPPLY_BREAKOUT": "Supply Zone Breakout",
+    "BREAKOUT_RETEST": "Breakout Retest",
+    "HAMMER_REJECT": "Hammer Rejection",
+    "BEARISH_ENGULF": "Bearish Engulfing",
+    "SHOOTING_STAR": "Shooting Star",
+    "ST_BOUNCE": "SuperTrend Bounce",
+    "HM_BEAR_CAUTION": "Momentum Caution (HM)",
+    "HM_BEAR_EXIT": "Momentum Bear Cross (HM)",
+    "SUPPORT_RETEST + CANDLE": "Support Retest + Reversal",
+    "BREAKOUT + BULL_CANDLE": "Supply Breakout + Bullish Candle",
+    "SUPPLY_REJECTION": "Supply Zone Rejection",
+    "SUPPLY_APPROACH": "Supply Zone Test",
+    "FAILED_BREAKOUT": "Failed Breakout",
+    "DEMAND_RETEST": "Demand Zone Retest",
+    "DEMAND_RECOVERY": "Demand Zone Recovery",
+    "SUPPORT_BREAKDOWN": "Support Breakdown",
+    "SUPPORT_RECLAIM": "Support Reclaim",
+    "OPEN_BELOW_FLOOR": "Open Below Support Floor",
+    "CONFLUENCE_BASE": "Confluence Base Breakout",
+    "GOLDEN_CROSS_TRIGGER": "EMA Golden Cross Trigger",
+    "EMA_GOLDEN_CROSS": "EMA Golden Cross",
+    "EMA_50_100_BULL": "50/100-Week EMA Golden Cross",
+    "EMA_50_200_BULL": "50/200-Week EMA Golden Cross",
+    "EMA_100_200_BULL": "100/200-Week EMA Golden Cross",
+    "EMA_50_100_BEAR": "50/100-Week EMA Death Cross",
+    "EMA_50_200_BEAR": "50/200-Week EMA Death Cross",
+    "EMA_100_200_BEAR": "100/200-Week EMA Death Cross",
+}
+
+_ACTION_LABELS = {
+    "HOLD": "Hold / Structure Intact",
+    "MONITOR": "Monitor",
+    "WAIT_FOR_SETUP": "Wait for Setup",
+    "EARLY_HM_RADAR": "Early Momentum Watch",
+    "REENTRY_RADAR": "Re-Entry Radar",
+    "REENTRY_TRIGGERED": "Buy / Re-Entry Triggered",
+    "REENTRY_SHAKEOUT": "Shakeout Re-Entry",
+    "CAUTION_WATCH": "Caution / Overhead Watch",
+    "FOCUS_EXIT_WATCH": "Tighten Stop / Watch",
+    "EXIT_OR_PARTIAL_BOOK": "Exit / Book Partial",
+    "EXIT_REVIEW": "Review Exit",
+    "PARTIAL_TRIM_REVIEW": "Review Partial Trim",
+    "SL_BREACHED_EXIT": "Exit (Stop Breached)",
+    "TARGET_1_HIT": "Target 1 Hit",
+    "TARGET_2_HIT": "Target 2 Hit",
+    "TARGET_3_HIT": "Target 3 Hit",
+}
+
+_REGIME_LABELS = {
+    "Buy/Buy": "Bullish Trend (Buy/Buy)",
+    "Buy/Sell": "Early Uptrend (Buy/Sell)",
+    "Sell/Buy": "Pullback / Mixed (Sell/Buy)",
+    "Sell/Sell": "Downtrend (Sell/Sell)",
+}
+
+_DIRECTION_LABELS = {
+    "BULLISH": "Bullish",
+    "BEARISH": "Bearish",
+    "NEUTRAL_WARNING": "Caution",
+}
+
+_FREQ_LABELS = {
+    "Y": "Yearly",
+    "HY": "Half-Yearly",
+    "Q": "Quarterly",
+    "M": "Monthly",
+}
+
+
+def _format_event_name(raw: object) -> str:
+    code = str(raw or "").strip()
+    if not code or code == "NONE":
+        return "No Primary Pattern"
+    if code in _EVENT_LABELS:
+        return _EVENT_LABELS[code]
+    if code.startswith("REVERSAL_"):
+        inner = code[len("REVERSAL_") :]
+        return f"Reversal: {_format_event_name(inner)}"
+    return code.replace("_", " ").title()
+
+
+def _format_level_name(raw: object, for_table: bool = False) -> str:
+    lvl = str(raw or "").strip()
+    if not lvl:
+        return "—" if for_table else ""
+    if lvl == "CANDLE":
+        return "Candlestick" if for_table else ""
+    if lvl == "HM_W":
+        return "Weekly Momentum (HM)"
+    if lvl in {"W_EMA_200_DZ_BASE", "W_EMA_20_DZ_BASE"}:
+        return "200-Week EMA + Demand Zone"
+
+    if m := re.fullmatch(r"W_EMA_(\d+)", lvl):
+        return f"{m.group(1)}-Week EMA"
+    if m := re.fullmatch(r"EMA_(\d+)_(\d+)", lvl):
+        return f"{m.group(1)}/{m.group(2)}-Week EMA"
+    if lvl in {"ST_7_3", "st_7_line"}:
+        return "SuperTrend (7,3)"
+    if lvl in {"ST_10_3", "st_10_line"}:
+        return "SuperTrend (10,3)"
+    if m := re.fullmatch(r"(Y|HY|Q|M)_(.+)", lvl):
+        freq_lbl = _FREQ_LABELS[m.group(1)]
+        sfx = m.group(2)
+        if sfx == "P":
+            return f"{freq_lbl} Pivot"
+        if sfx.startswith("Fib_"):
+            return f"{freq_lbl} Fib {sfx[4:]}"
+        if sfx == "CPR_TC":
+            return f"{freq_lbl} CPR Top"
+        if sfx == "CPR_BC":
+            return f"{freq_lbl} CPR Bottom"
+        if re.fullmatch(r"S\d+", sfx):
+            return f"{freq_lbl} Support {sfx}"
+        if re.fullmatch(r"R\d+", sfx):
+            return f"{freq_lbl} Resistance {sfx}"
+        return f"{freq_lbl} {sfx.replace('_', ' ')}"
+    if lvl.startswith("SZ_R"):
+        return "Supply Zone (RSI)"
+    if lvl.startswith("DZ_R"):
+        return "Demand Zone (RSI)"
+    return lvl.replace("_", " ")
+
+
+def _format_level_at_price(text: object) -> str:
+    s = str(text or "").strip()
+    if not s or s.lower() in {"none", "nan"}:
+        return "None"
+    if s.lower() == "blue sky":
+        return "Blue Sky (No Overhead Barrier)"
+    if "@" in s:
+        left, right = s.split("@", 1)
+        px = right.strip()
+        px_fmt = f"₹{px}" if not px.startswith("₹") else px
+        return f"{_format_level_name(left.strip())} @ {px_fmt}"
+    return _format_level_name(s)
+
+
+def _format_scenario_text(text: object) -> str:
+    s = str(text or "")
+    s = re.sub(
+        r"\b(?:W_EMA_\d+|ST_(?:7|10)_3|st_(?:7|10)_line|(?:Y|HY|Q|M)_(?:Fib_[SR]\d+|CPR_[TB]C|[PSR]\d+)|(?:SZ|DZ)_R\d+_[0-9-]+)\b",
+        lambda m: _format_level_name(m.group(0)),
+        s,
+    )
+    return s
+
+
+def _format_event_pill_label(ev_type: str, target_id: str) -> str:
+    ev_lbl = _format_event_name(ev_type)
+    if ev_type.startswith("EMA_") or target_id in {"", "CANDLE", "HM_W", "W_EMA_200_DZ_BASE"}:
+        return ev_lbl
+    lvl_lbl = _format_level_name(target_id)
+    return f"{ev_lbl} ({lvl_lbl})" if lvl_lbl else ev_lbl
+
+
+def _parse_events_str_pills(events_str: str) -> list[tuple[str, str]]:
+    """Parse fallback events_str into [(label, direction)] tuples."""
+    if not events_str:
+        return []
+    pills: list[tuple[str, str]] = []
+    for part in events_str.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        if "[" in item and item.endswith("]"):
+            ev_t, tgt = item[:-1].split("[", 1)
+        else:
+            ev_t, tgt = item, ""
+        ev_t = ev_t.strip()
+        if ev_t in {"BEARISH_ENGULF", "SHOOTING_STAR", "FAILED_BREAKOUT", "SUPPLY_REJECTION", "SUPPORT_BREAKDOWN", "OPEN_BELOW_FLOOR", "HM_BEAR_EXIT"} or ev_t.endswith("_BEAR"):
+            direction = "BEARISH"
+        elif ev_t in {"SUPPLY_APPROACH", "HM_BEAR_CAUTION"}:
+            direction = "NEUTRAL_WARNING"
+        else:
+            direction = "BULLISH"
+        pills.append((_format_event_pill_label(ev_t, tgt.strip()), direction))
+    return pills
+
+
+def _fmt_lvl_pct(val: object, close_px: float) -> str:
+    if val is None or pd.isna(val):
+        return "N/A"
+    v = float(val)
+    pct = ((v - close_px) / close_px * 100.0) if close_px > 0 else 0.0
+    return f"₹{v:,.2f} ({pct:+.1f}%)"
+
+
+def _build_plain_events_df(events_list: list[Any]) -> pd.DataFrame:
+    rows = [
+        {
+            "Week": str(e.week_start),
+            "Signal": _format_event_name(e.event_type),
+            "Trigger Level": _format_level_name(e.target_id, for_table=True),
+            "Direction": _DIRECTION_LABELS.get(str(e.direction), str(e.direction).title()),
+            "Status": "Confirmed" if bool(e.is_confirmed) else "Developing",
+        }
+        for e in events_list
+    ]
+    return pd.DataFrame(rows)
+
+
+def _render_deep_dive_events_section(
+    wk_evs: list[Any],
+    recent_evs: list[Any],
+    meta_events_str: str,
+    live_events_str: str,
+    recent_limit: int = 15,
+) -> None:
+    if wk_evs:
+        st.subheader(f"Selected Week Signals ({wk_evs[0].week_start})")
+        st.dataframe(_build_plain_events_df(wk_evs), use_container_width=True, hide_index=True)
+
+    st.subheader("Recent Signals History")
+    if recent_evs:
+        st.dataframe(
+            _build_plain_events_df(list(reversed(recent_evs[-recent_limit:]))),
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        st.caption("No recent signal events detected.")
+
+    with st.expander("Technical / Raw Event Details", expanded=False):
+        st.caption(f"**Raw `events_str`:** `{meta_events_str or live_events_str or 'None'}`")
+        if meta_events_str and live_events_str and meta_events_str != live_events_str:
+            st.caption(f"**Live Bar Events:** `{live_events_str}`")
+        if wk_evs:
+            st.markdown("##### Selected Week Raw Records")
+            st.dataframe(pd.DataFrame([vars(e) for e in wk_evs]), use_container_width=True, hide_index=True)
+        if recent_evs:
+            st.markdown("##### Recent Raw Records")
+            st.dataframe(pd.DataFrame([vars(e) for e in recent_evs[-recent_limit:]]), use_container_width=True, hide_index=True)
+
+
 def render_weekly_chart(
     isin: str,
     symbol: str,
@@ -376,7 +680,7 @@ def render_weekly_chart(
     target_week: str | None = None,
     in_dialog: bool = False,
     row_meta: pd.Series | None = None,
-) -> tuple[list[Any], list[Any]]:
+) -> tuple[list[Any], list[Any], str, str]:
     with open(CONFIG_FILE, "r", encoding="utf-8") as f:
         params = yaml.safe_load(f)
 
@@ -400,71 +704,192 @@ def render_weekly_chart(
 
     live_events_str = ", ".join(f"{e.event_type}[{e.target_id}]" for e in wk_evs)
     meta_events_str = str(row_meta.get("events_str") or "") if row_meta is not None else ""
-    display_events_str = meta_events_str or live_events_str or "None"
 
-    if row_meta is not None:
-        setup_lbl = str(row_meta.get("setup_label") or "NONE")
-        score_val = float(row_meta["priority_score"]) if pd.notna(row_meta.get("priority_score")) else 0.0
-        obs_str = str(row_meta.get("obstacle_above") or brief["obstacle_above"])
-        flr_str = str(row_meta.get("floor_below") or brief["floor_below_1"])
-        rr_val = f"{float(row_meta['indicative_rr']):.1f}x" if pd.notna(row_meta.get("indicative_rr")) else "N/A"
-        m1, m2, m3, m4, m5 = st.columns([1.4, 0.9, 1.3, 1.3, 0.8])
-        m1.metric("Pattern Setup", setup_lbl)
-        m2.metric("Pattern Score", f"{score_val:.1f}")
-        m3.metric("Obstacle Above", obs_str)
-        m4.metric("Floor Below", flr_str)
-        m5.metric("Head/Floor", rr_val)
+    close_px = float(brief["close"])
+    setup_raw = str(row_meta.get("setup_label") or "NONE") if row_meta is not None else "NONE"
+    setup_plain = _format_event_name(setup_raw)
+    score_val = (
+        float(row_meta["priority_score"])
+        if (row_meta is not None and pd.notna(row_meta.get("priority_score")))
+        else None
+    )
+    rr_num = (
+        float(row_meta["indicative_rr"])
+        if (row_meta is not None and pd.notna(row_meta.get("indicative_rr")))
+        else (float(brief["indicative_rr"]) if pd.notna(brief.get("indicative_rr")) else None)
+    )
+    rr_display = f"{rr_num:.1f}x" if rr_num is not None else "N/A"
+    rr_color = (
+        "#7EC4A6"
+        if (rr_num is not None and rr_num >= 1.5)
+        else ("#D4B270" if (rr_num is not None and rr_num >= 0.8) else ("#E09B9B" if rr_num is not None else "#9FB0C7"))
+    )
 
-    st.info(f"**Raw Detected Events (`events_str` for {last_wk}):** `{display_events_str}`")
-    if meta_events_str and live_events_str and meta_events_str != live_events_str:
-        st.caption(f"**Live Bar Events:** `{live_events_str}`")
+    fund_df = load_fundamentals_df()
+    fund_match = fund_df[fund_df["symbol"] == symbol] if not fund_df.empty else pd.DataFrame()
+    fund_row = fund_match.iloc[0] if not fund_match.empty else None
+    fund_rating = str(fund_row.get("fund_rating") or "Unrated") if fund_row is not None else "Unrated"
+    fund_score_txt = (
+        f"{float(fund_row['fund_score']):.1f} / 10"
+        if (fund_row is not None and pd.notna(fund_row.get("fund_score")))
+        else "Not yet synced"
+    )
+    fund_color_map = {
+        "Excellent": "#7EC4A6",
+        "Good": "#82B8D9",
+        "Fair": "#D4B270",
+        "Weak": "#E09B9B",
+    }
+    fund_color = fund_color_map.get(fund_rating, "#9FB0C7")
 
-    col_a, col_b = st.columns([2.2, 1])
-    with col_b:
-        st.markdown("### Conditional Scenario Brief")
-        st.info(f"**Action:** {brief['action']} ({brief['urgency']}) | **Regime:** {brief['st_regime']}")
-        st.write(f"**Close ({last_wk}):** Rs {brief['close']} | **Confirmed:** {brief['is_confirmed']}")
-        st.write(f"**Suggested SL:** Rs {brief['stop_loss']} | **Confluence T1:** Rs {brief['target_1']}")
-        st.write(f"**Target T2:** Rs {brief['target_2']} | **Target T3:** Rs {brief['target_3']}")
-        st.write(f"**Obstacle Above:** {brief['obstacle_above']}")
-        st.write(f"**Floor Below #1:** {brief['floor_below_1']}")
-        st.success(f"**Bull Trigger:** {brief['bullish_scenario']}")
-        st.error(f"**Bear Invalidation:** {brief['bearish_scenario']}")
-        if not in_dialog:
-            if st.button(f"View {symbol} Fundamental Scorecard", use_container_width=True, key=f"sc_btn_{symbol}_{last_wk}"):
-                show_fundamental_modal(symbol)
+    raw_action = str(brief.get("action") or "MONITOR")
+    verdict_txt = _ACTION_LABELS.get(raw_action, raw_action.replace("_", " ").title())
+    if score_val is not None and score_val >= 73.0 and raw_action in {"HOLD", "MONITOR", "WAIT_FOR_SETUP"}:
+        verdict_txt = "Primary Setup"
+    trend_txt = _REGIME_LABELS.get(str(brief["st_regime"]), str(brief["st_regime"]))
+    score_display = f"{score_val:.1f} / 100" if score_val is not None else "N/A"
+    status_txt = f"{'Confirmed Close' if brief['is_confirmed'] else 'Developing Mid-Week'} · {last_wk}"
 
-    with col_a:
-        plot_df = struct_view.tail(120).copy()
-        fig = go.Figure()
-        fig.add_trace(
-            go.Candlestick(
-                x=plot_df["week_start"],
-                open=plot_df["open"],
-                high=plot_df["high"],
-                low=plot_df["low"],
-                close=plot_df["close"],
-                name=symbol,
+    # Row 1: Top 5 KPI cards
+    st.markdown(
+        f"""
+        <div class="dd-kpi-grid">
+          <div class="dd-card">
+            <div class="dd-card-label">Verdict &amp; Trend</div>
+            <div class="dd-card-val">{html.escape(verdict_txt)}</div>
+            <div class="dd-card-sub">{html.escape(trend_txt)}</div>
+          </div>
+          <div class="dd-card">
+            <div class="dd-card-label">Setup Score</div>
+            <div class="dd-card-val">{html.escape(score_display)}</div>
+            <div class="dd-card-sub">{html.escape(setup_plain)}</div>
+          </div>
+          <div class="dd-card">
+            <div class="dd-card-label">Fundamental Rating</div>
+            <div class="dd-card-val" style="color:{fund_color};">{html.escape(fund_rating)}</div>
+            <div class="dd-card-sub">{html.escape(fund_score_txt)}</div>
+          </div>
+          <div class="dd-card">
+            <div class="dd-card-label">Head / Floor R:R</div>
+            <div class="dd-card-val" style="color:{rr_color};">{html.escape(rr_display)}</div>
+            <div class="dd-card-sub">Reward vs. Support Risk</div>
+          </div>
+          <div class="dd-card">
+            <div class="dd-card-label">Close Price</div>
+            <div class="dd-card-val">₹{close_px:,.2f}</div>
+            <div class="dd-card-sub">{html.escape(status_txt)}</div>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # Row 2: Action Plan & Levels Summary Strip
+    obs_raw = row_meta.get("obstacle_above") if (row_meta is not None and pd.notna(row_meta.get("obstacle_above"))) else brief["obstacle_above"]
+    flr_raw = row_meta.get("floor_below") if (row_meta is not None and pd.notna(row_meta.get("floor_below"))) else brief["floor_below_1"]
+    obs_plain = _format_level_at_price(obs_raw)
+    flr_plain = _format_level_at_price(flr_raw)
+    bull_plain = _format_scenario_text(brief["bullish_scenario"])
+    bear_plain = _format_scenario_text(brief["bearish_scenario"])
+
+    sl_str = _fmt_lvl_pct(brief.get("stop_loss"), close_px)
+    t1_str = _fmt_lvl_pct(brief.get("target_1"), close_px)
+    t2_str = _fmt_lvl_pct(brief.get("target_2"), close_px)
+    t3_str = _fmt_lvl_pct(brief.get("target_3"), close_px)
+
+    st.markdown(
+        f"""
+        <div class="dd-plan-box">
+          <div style="display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 18px;">
+            <div><strong>Entry / Bull Trigger:</strong> {html.escape(bull_plain)}</div>
+            <div><strong>Bear Invalidation:</strong> {html.escape(bear_plain)}</div>
+            <div><strong>Stop Loss:</strong> {html.escape(sl_str)}</div>
+            <div><strong>Targets:</strong> T1 {html.escape(t1_str)} &nbsp;·&nbsp; T2 {html.escape(t2_str)} &nbsp;·&nbsp; T3 {html.escape(t3_str)}</div>
+            <div><strong>Nearest Resistance:</strong> {html.escape(obs_plain)}</div>
+            <div><strong>Nearest Support:</strong> {html.escape(flr_plain)}</div>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # Row 3: Why It Qualified (plain-English pills)
+    st.markdown("**Why It Qualified**")
+    if wk_evs:
+        seen_pills: dict[str, str] = {}
+        for e in wk_evs:
+            lbl = _format_event_pill_label(e.event_type, e.target_id)
+            if lbl not in seen_pills:
+                seen_pills[lbl] = str(e.direction)
+        pill_items = list(seen_pills.items())
+    else:
+        pill_items = _parse_events_str_pills(meta_events_str)
+
+    if pill_items:
+        pills_html = []
+        for lbl, direction in pill_items:
+            cls = (
+                "dd-pill-bull"
+                if direction == "BULLISH"
+                else ("dd-pill-bear" if direction == "BEARISH" else "dd-pill-warn")
             )
+            pills_html.append(f"<span class='dd-pill {cls}'>{html.escape(lbl)}</span>")
+        st.markdown(f"<div class='dd-pill-wrap'>{''.join(pills_html)}</div>", unsafe_allow_html=True)
+    else:
+        st.caption("No active trigger signals detected on this weekly bar.")
+
+    # Row 4: Key Fundamentals Snapshot Inline + Scorecard Button
+    f_snap_col, f_btn_col = st.columns([4.2, 1.3], vertical_alignment="center")
+    if fund_row is not None:
+        roce_txt = f"{float(fund_row['roce_pct']):.1f}%" if pd.notna(fund_row.get("roce_pct")) else "N/A"
+        pe_txt = f"{float(fund_row['stock_pe']):.1f}" if pd.notna(fund_row.get("stock_pe")) else "N/A"
+        de_txt = f"{float(fund_row['debt_to_equity']):.2f}" if pd.notna(fund_row.get("debt_to_equity")) else "N/A"
+        mcap_txt = _fmt_cr(fund_row.get("mcap_cr"))
+        f_snap_col.caption(
+            f"**Fundamentals Snapshot:** Rating **{fund_rating}** ({fund_score_txt})  |  "
+            f"ROCE **{roce_txt}**  |  P/E **{pe_txt}**  |  D/E **{de_txt}**  |  MCap **{mcap_txt}**"
         )
-        fig.add_trace(go.Scatter(x=plot_df["week_start"], y=plot_df["st_7_line"], name="ST(7,3)", line=dict(color="green", width=1.5)))
-        fig.add_trace(go.Scatter(x=plot_df["week_start"], y=plot_df["st_10_line"], name="ST(10,3)", line=dict(color="darkgreen", width=1.5, dash="dot")))
-        if "W_EMA_200" in plot_df.columns:
-            fig.add_trace(go.Scatter(x=plot_df["week_start"], y=plot_df["W_EMA_200"], name="W_EMA_200", line=dict(color="blue", width=1.5)))
+    else:
+        f_snap_col.caption("**Fundamentals Snapshot:** Not yet cached from Screener.in.")
 
-        for z in snaps_bar:
-            if z.state in ("ACTIVE", "BROKEN_CANDIDATE_FLIP", "CONFIRMED_FLIPPED"):
-                fill_col = "rgba(0, 180, 120, 0.15)" if "DEMAND" in z.current_role else "rgba(30, 120, 240, 0.15)"
-                fig.add_hrect(y0=z.zone_low, y1=z.zone_high, fillcolor=fill_col, line_width=0)
+    if not in_dialog:
+        if f_btn_col.button("View Full Scorecard", use_container_width=True, key=f"sc_btn_{symbol}_{last_wk}"):
+            show_fundamental_modal(symbol)
+    else:
+        f_btn_col.caption("Expand scorecard below ↓")
 
-        fig.update_layout(height=height, xaxis_rangeslider_visible=False, title=f"{symbol} — Weekly Structure & Zones ({last_wk})")
-        st.plotly_chart(fig, use_container_width=True)
+    # Row 5: Weekly Structure Chart
+    plot_df = struct_view.tail(120).copy()
+    fig = go.Figure()
+    fig.add_trace(
+        go.Candlestick(
+            x=plot_df["week_start"],
+            open=plot_df["open"],
+            high=plot_df["high"],
+            low=plot_df["low"],
+            close=plot_df["close"],
+            name=symbol,
+        )
+    )
+    fig.add_trace(go.Scatter(x=plot_df["week_start"], y=plot_df["st_7_line"], name="SuperTrend (7,3)", line=dict(color="green", width=1.5)))
+    fig.add_trace(go.Scatter(x=plot_df["week_start"], y=plot_df["st_10_line"], name="SuperTrend (10,3)", line=dict(color="darkgreen", width=1.5, dash="dot")))
+    if "W_EMA_200" in plot_df.columns:
+        fig.add_trace(go.Scatter(x=plot_df["week_start"], y=plot_df["W_EMA_200"], name="200-Week EMA", line=dict(color="blue", width=1.5)))
+
+    for z in snaps_bar:
+        if z.state in ("ACTIVE", "BROKEN_CANDIDATE_FLIP", "CONFIRMED_FLIPPED"):
+            fill_col = "rgba(0, 180, 120, 0.15)" if "DEMAND" in z.current_role else "rgba(30, 120, 240, 0.15)"
+            fig.add_hrect(y0=z.zone_low, y1=z.zone_high, fillcolor=fill_col, line_width=0)
+
+    fig.update_layout(height=height, xaxis_rangeslider_visible=False, title=f"{symbol} — Weekly Structure & Zones ({last_wk})")
+    st.plotly_chart(fig, use_container_width=True)
 
     if in_dialog:
-        with st.expander(f"Screener.in Fundamental Scorecard — {symbol}", expanded=False):
+        with st.expander(f"Full Screener.in Scorecard — {symbol}", expanded=False):
             _render_fundamental_scorecard_body(symbol)
 
-    return wk_evs, [e for e in events if e.week_start <= last_wk]
+    filtered_evs = [e for e in events if e.week_start <= last_wk]
+    return wk_evs, filtered_evs, meta_events_str, live_events_str
 
 
 @st.dialog("Stock Deep-Dive & Scenario Brief", width="large")
@@ -476,20 +901,15 @@ def show_deep_dive_modal(
 ) -> None:
     wk_param = f"&week={quote(target_week)}" if target_week else ""
     st.caption(f"[Open {symbol} Full Deep-Dive in New Tab ↗](?view=deep_dive&symbol={quote(symbol)}{wk_param})")
-    wk_evs, all_evs = render_weekly_chart(
+    wk_evs, all_evs, meta_str, live_str = render_weekly_chart(
         isin,
         symbol,
-        height=460,
+        height=440,
         target_week=target_week,
         in_dialog=True,
         row_meta=row_meta,
     )
-    if wk_evs:
-        st.markdown("#### Selected Week Detected Events")
-        st.dataframe(pd.DataFrame([vars(e) for e in wk_evs]), use_container_width=True, hide_index=True)
-    elif all_evs:
-        st.markdown("#### Recent Detected Events")
-        st.dataframe(pd.DataFrame([vars(e) for e in all_evs[-10:]]), use_container_width=True, hide_index=True)
+    _render_deep_dive_events_section(wk_evs, all_evs, meta_str, live_str, recent_limit=10)
 
 
 def _attach_fundamentals(df: pd.DataFrame, fund_df: pd.DataFrame) -> pd.DataFrame:
@@ -1171,21 +1591,14 @@ def main() -> None:
                 row_meta = hist_match.iloc[0]
 
         isin = str(row_meta["isin"])
-        wk_evs, events = render_weekly_chart(
+        wk_evs, events, meta_str, live_str = render_weekly_chart(
             isin,
             sel_sym,
-            height=580,
+            height=540,
             target_week=target_wk or None,
             row_meta=row_meta,
         )
-
-        if wk_evs:
-            st.subheader(f"Selected Week Detected Events ({wk_evs[0].week_start})")
-            st.dataframe(pd.DataFrame([vars(e) for e in wk_evs]), use_container_width=True, hide_index=True)
-
-        st.subheader("Recent Detected Events")
-        if events:
-            st.dataframe(pd.DataFrame([vars(e) for e in events[-15:]]), use_container_width=True, hide_index=True)
+        _render_deep_dive_events_section(wk_evs, events, meta_str, live_str, recent_limit=15)
 
     elif page == "3. Watchlist & Position Manager":
         if not _require_admin_auth("Watchlist & Position Manager"):
