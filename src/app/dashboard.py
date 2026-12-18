@@ -9,6 +9,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -95,6 +96,15 @@ def _inject_custom_css() -> None:
         }
         table.nse-grid tbody tr:hover { background: #222B3C; }
         .sym-cell { font-weight: 700; color: #EEF2F6; font-size: 13px; }
+        .sym-link, .sym-link:visited {
+            color: #EEF2F6;
+            text-decoration: none;
+            font-weight: 700;
+        }
+        .sym-link:hover {
+            color: #FFFFFF;
+            text-decoration: underline;
+        }
         .tier-sub { display: block; font-size: 10.5px; color: #8B9BB4; font-weight: 400; }
         .setup-pill {
             display: inline-block;
@@ -256,6 +266,7 @@ def load_portfolio_alerts_df() -> pd.DataFrame:
 
 def _jump_to_stock(symbol: str) -> None:
     st.session_state["selected_symbol"] = symbol
+    st.session_state["deep_dive_week"] = ""
     st.session_state["nav_page"] = "2. Stock Deep-Dive & Scenario Brief"
     st.rerun()
 
@@ -266,8 +277,7 @@ def _fmt_cr(val: object) -> str:
     return f"₹{float(val):,.1f} Cr"
 
 
-@st.dialog("Screener.in Fundamental Scorecard", width="large")
-def show_fundamental_modal(symbol: str) -> None:
+def _render_fundamental_scorecard_body(symbol: str) -> None:
     fund_df = load_fundamentals_df()
     match = fund_df[fund_df["symbol"] == symbol] if not fund_df.empty else pd.DataFrame()
 
@@ -354,7 +364,19 @@ def show_fundamental_modal(symbol: str) -> None:
     st.caption(f"Source: Screener.in ({scope})  |  [Open on Screener.in](https://www.screener.in/company/{symbol}/)")
 
 
-def render_weekly_chart(isin: str, symbol: str, height: int = 540) -> None:
+@st.dialog("Screener.in Fundamental Scorecard", width="large")
+def show_fundamental_modal(symbol: str) -> None:
+    _render_fundamental_scorecard_body(symbol)
+
+
+def render_weekly_chart(
+    isin: str,
+    symbol: str,
+    height: int = 540,
+    target_week: str | None = None,
+    in_dialog: bool = False,
+    row_meta: pd.Series | None = None,
+) -> tuple[list[Any], list[Any]]:
     with open(CONFIG_FILE, "r", encoding="utf-8") as f:
         params = yaml.safe_load(f)
 
@@ -363,10 +385,39 @@ def render_weekly_chart(isin: str, symbol: str, height: int = 540) -> None:
     _, snaps = build_zone_history(struct)
     events = detect_events(struct, snaps, params)
 
-    last = struct.iloc[-1]
+    wk_strs = pd.to_datetime(struct["week_start"]).dt.date.astype(str).tolist()
+    if target_week and target_week in wk_strs:
+        bar_idx = wk_strs.index(target_week)
+    else:
+        bar_idx = len(struct) - 1
+
+    struct_view = struct.iloc[: bar_idx + 1]
+    last = struct_view.iloc[-1]
+    snaps_bar = snaps[bar_idx]
     last_wk = str(pd.Timestamp(last["week_start"]).date())
     wk_evs = [e for e in events if e.week_start == last_wk]
-    brief = evaluate_position_and_brief(HoldingProfile(isin, symbol, "TACTICAL", True), last, snaps[-1], wk_evs)
+    brief = evaluate_position_and_brief(HoldingProfile(isin, symbol, "TACTICAL", True), last, snaps_bar, wk_evs)
+
+    live_events_str = ", ".join(f"{e.event_type}[{e.target_id}]" for e in wk_evs)
+    meta_events_str = str(row_meta.get("events_str") or "") if row_meta is not None else ""
+    display_events_str = meta_events_str or live_events_str or "None"
+
+    if row_meta is not None:
+        setup_lbl = str(row_meta.get("setup_label") or "NONE")
+        score_val = float(row_meta["priority_score"]) if pd.notna(row_meta.get("priority_score")) else 0.0
+        obs_str = str(row_meta.get("obstacle_above") or brief["obstacle_above"])
+        flr_str = str(row_meta.get("floor_below") or brief["floor_below_1"])
+        rr_val = f"{float(row_meta['indicative_rr']):.1f}x" if pd.notna(row_meta.get("indicative_rr")) else "N/A"
+        m1, m2, m3, m4, m5 = st.columns([1.4, 0.9, 1.3, 1.3, 0.8])
+        m1.metric("Pattern Setup", setup_lbl)
+        m2.metric("Pattern Score", f"{score_val:.1f}")
+        m3.metric("Obstacle Above", obs_str)
+        m4.metric("Floor Below", flr_str)
+        m5.metric("Head/Floor", rr_val)
+
+    st.info(f"**Raw Detected Events (`events_str` for {last_wk}):** `{display_events_str}`")
+    if meta_events_str and live_events_str and meta_events_str != live_events_str:
+        st.caption(f"**Live Bar Events:** `{live_events_str}`")
 
     col_a, col_b = st.columns([2.2, 1])
     with col_b:
@@ -379,11 +430,12 @@ def render_weekly_chart(isin: str, symbol: str, height: int = 540) -> None:
         st.write(f"**Floor Below #1:** {brief['floor_below_1']}")
         st.success(f"**Bull Trigger:** {brief['bullish_scenario']}")
         st.error(f"**Bear Invalidation:** {brief['bearish_scenario']}")
-        if st.button(f"View {symbol} Fundamental Scorecard", use_container_width=True):
-            show_fundamental_modal(symbol)
+        if not in_dialog:
+            if st.button(f"View {symbol} Fundamental Scorecard", use_container_width=True, key=f"sc_btn_{symbol}_{last_wk}"):
+                show_fundamental_modal(symbol)
 
     with col_a:
-        plot_df = struct.tail(120).copy()
+        plot_df = struct_view.tail(120).copy()
         fig = go.Figure()
         fig.add_trace(
             go.Candlestick(
@@ -400,13 +452,44 @@ def render_weekly_chart(isin: str, symbol: str, height: int = 540) -> None:
         if "W_EMA_200" in plot_df.columns:
             fig.add_trace(go.Scatter(x=plot_df["week_start"], y=plot_df["W_EMA_200"], name="W_EMA_200", line=dict(color="blue", width=1.5)))
 
-        for z in snaps[-1]:
+        for z in snaps_bar:
             if z.state in ("ACTIVE", "BROKEN_CANDIDATE_FLIP", "CONFIRMED_FLIPPED"):
                 fill_col = "rgba(0, 180, 120, 0.15)" if "DEMAND" in z.current_role else "rgba(30, 120, 240, 0.15)"
                 fig.add_hrect(y0=z.zone_low, y1=z.zone_high, fillcolor=fill_col, line_width=0)
 
-        fig.update_layout(height=height, xaxis_rangeslider_visible=False, title=f"{symbol} — Weekly Structure & Zones")
+        fig.update_layout(height=height, xaxis_rangeslider_visible=False, title=f"{symbol} — Weekly Structure & Zones ({last_wk})")
         st.plotly_chart(fig, use_container_width=True)
+
+    if in_dialog:
+        with st.expander(f"Screener.in Fundamental Scorecard — {symbol}", expanded=False):
+            _render_fundamental_scorecard_body(symbol)
+
+    return wk_evs, [e for e in events if e.week_start <= last_wk]
+
+
+@st.dialog("Stock Deep-Dive & Scenario Brief", width="large")
+def show_deep_dive_modal(
+    isin: str,
+    symbol: str,
+    row_meta: pd.Series | None = None,
+    target_week: str | None = None,
+) -> None:
+    wk_param = f"&week={quote(target_week)}" if target_week else ""
+    st.caption(f"[Open {symbol} Full Deep-Dive in New Tab ↗](?view=deep_dive&symbol={quote(symbol)}{wk_param})")
+    wk_evs, all_evs = render_weekly_chart(
+        isin,
+        symbol,
+        height=460,
+        target_week=target_week,
+        in_dialog=True,
+        row_meta=row_meta,
+    )
+    if wk_evs:
+        st.markdown("#### Selected Week Detected Events")
+        st.dataframe(pd.DataFrame([vars(e) for e in wk_evs]), use_container_width=True, hide_index=True)
+    elif all_evs:
+        st.markdown("#### Recent Detected Events")
+        st.dataframe(pd.DataFrame([vars(e) for e in all_evs[-10:]]), use_container_width=True, hide_index=True)
 
 
 def _attach_fundamentals(df: pd.DataFrame, fund_df: pd.DataFrame) -> pd.DataFrame:
@@ -553,7 +636,13 @@ def _render_setup_section(
         key=f"{widget_prefix}_pick_{cur_wk}",
     )
     if chart_col.button("Chart", use_container_width=True, key=f"{widget_prefix}_chart_{cur_wk}"):
-        _jump_to_stock(picked_sym)
+        picked_row = view_df[view_df["symbol"] == picked_sym].iloc[0]
+        show_deep_dive_modal(
+            str(picked_row["isin"]),
+            picked_sym,
+            row_meta=picked_row,
+            target_week=cur_wk,
+        )
     if modal_col.button("Scorecard", use_container_width=True, key=f"{widget_prefix}_modal_{cur_wk}"):
         show_fundamental_modal(picked_sym)
     missing = [s for s in syms if s not in cached_syms]
@@ -565,13 +654,16 @@ def _render_setup_section(
         st.cache_data.clear()
         st.rerun()
 
-    _render_wrapped_table(view_df)
+    _render_wrapped_table(view_df, cur_wk=cur_wk)
 
 
-def _render_wrapped_table(df: pd.DataFrame) -> None:
+def _render_wrapped_table(df: pd.DataFrame, cur_wk: str = "") -> None:
     rows_html: list[str] = []
     for _, r in df.iterrows():
-        sym = html.escape(str(r["symbol"]))
+        raw_sym = str(r["symbol"])
+        sym = html.escape(raw_sym)
+        row_wk = str(r.get("week_start") or cur_wk or "").strip()
+        href = f"?view=deep_dive&symbol={quote(raw_sym)}" + (f"&week={quote(row_wk)}" if row_wk else "")
         tier = html.escape(str(r.get("liquidity_tier", "")).replace("_", " "))
         setup = html.escape(str(r.get("setup_label", "")).replace("_", " "))
         sc = float(r.get("priority_score", 0.0))
@@ -588,7 +680,7 @@ def _render_wrapped_table(df: pd.DataFrame) -> None:
 
         rows_html.append(
             f"<tr>"
-            f"<td><span class='sym-cell'>{sym}</span><span class='tier-sub'>{tier}</span></td>"
+            f"<td><span class='sym-cell'><a class='sym-link' href='{html.escape(href)}' target='_blank' rel='noopener noreferrer'>{sym}</a></span><span class='tier-sub'>{tier}</span></td>"
             f"<td><span class='setup-pill'>{setup}</span></td>"
             f"<td><div class='score-wrap'><div class='score-track'><div class='score-fill' style='width:{min(100, sc):.0f}%;background:{bar_col};'></div></div><span class='score-num' style='color:{bar_col};'>{sc:.1f}</span></div></td>"
             f"<td>{fund_html}</td>"
@@ -897,6 +989,16 @@ def main() -> None:
     if "nav_page" not in st.session_state:
         st.session_state["nav_page"] = pages[0]
 
+    qp_view = str(st.query_params.get("view", "")).strip()
+    qp_sym = str(st.query_params.get("symbol", "")).strip().upper()
+    qp_week = str(st.query_params.get("week", "")).strip()
+    qp_sig = (qp_view, qp_sym, qp_week)
+    if qp_view == "deep_dive" and qp_sym and st.session_state.get("_applied_qp") != qp_sig:
+        st.session_state["_applied_qp"] = qp_sig
+        st.session_state["nav_page"] = "2. Stock Deep-Dive & Scenario Brief"
+        st.session_state["selected_symbol"] = qp_sym
+        st.session_state["deep_dive_week"] = qp_week
+
     page = st.sidebar.radio("Navigation", pages, key="nav_page")
 
     if not DB_FILE.exists():
@@ -1054,18 +1156,32 @@ def main() -> None:
             default_idx = 0
 
         sel_sym = st.selectbox("Select NSE Stock (type to search)", symbols, index=default_idx)
+        if sel_sym != saved_sym:
+            st.session_state["deep_dive_week"] = ""
         st.session_state["selected_symbol"] = sel_sym
-        row_meta = scan_df[scan_df["symbol"] == sel_sym].iloc[0]
-        isin = row_meta["isin"]
 
-        render_weekly_chart(isin, sel_sym, height=580)
+        latest_row = scan_df[scan_df["symbol"] == sel_sym].iloc[0]
+        latest_sym_wk = str(latest_row.get("week_start") or "")
+        target_wk = str(st.session_state.get("deep_dive_week") or "").strip()
 
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            params = yaml.safe_load(f)
-        daily = pd.read_parquet(DAILY_DIR / f"{isin}.parquet")
-        struct = build_market_structure(daily, price_mode="split_only")
-        _, snaps = build_zone_history(struct)
-        events = detect_events(struct, snaps, params)
+        row_meta = latest_row
+        if target_wk and target_wk != latest_sym_wk and not hist_df.empty:
+            hist_match = hist_df[(hist_df["symbol"] == sel_sym) & (hist_df["week_start"].astype(str) == target_wk)]
+            if not hist_match.empty:
+                row_meta = hist_match.iloc[0]
+
+        isin = str(row_meta["isin"])
+        wk_evs, events = render_weekly_chart(
+            isin,
+            sel_sym,
+            height=580,
+            target_week=target_wk or None,
+            row_meta=row_meta,
+        )
+
+        if wk_evs:
+            st.subheader(f"Selected Week Detected Events ({wk_evs[0].week_start})")
+            st.dataframe(pd.DataFrame([vars(e) for e in wk_evs]), use_container_width=True, hide_index=True)
 
         st.subheader("Recent Detected Events")
         if events:
