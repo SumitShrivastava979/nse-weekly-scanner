@@ -25,7 +25,7 @@ import yaml
 from src.core.structure_engine import build_market_structure
 from src.core.zone_registry import build_zone_history
 from src.data.screener_fundamentals import CACHE_FILE as FUND_CACHE_FILE
-from src.data.screener_fundamentals import refresh_fundamentals_cache
+from src.data.screener_fundamentals import refresh_fundamentals_cache, score_screener_metrics
 from src.portfolio import (
     DEFAULT_BROKERS,
     PORTFOLIO_COLUMNS,
@@ -339,91 +339,173 @@ def _fmt_cr(val: object) -> str:
     return f"₹{float(val):,.1f} Cr"
 
 
+def _sync_single_symbol_fundamentals(symbol: str) -> None:
+    """Fetch & cache Screener.in fundamentals for a single symbol and rerun cleanly."""
+    try:
+        with st.spinner(f"Syncing {symbol} from Screener.in..."):
+            updated = refresh_fundamentals_cache([symbol], ttl_days=0, max_new_fetches=1, pause_sec=0.0)
+        if updated is not None and not updated.empty and symbol in set(updated["symbol"].astype(str)):
+            st.cache_data.clear()
+            st.rerun()
+        else:
+            st.warning(
+                f"Could not sync Screener.in fundamentals for {symbol}. "
+                "Screener.in may be rate-limiting or missing data for this ticker."
+            )
+    except Exception as exc:
+        st.warning(f"Failed to sync {symbol} from Screener.in: {exc}")
+
+
+def _score_fund_row(r: pd.Series) -> dict[str, Any]:
+    """Compute balanced 10-point scorecard metrics for a cached fundamentals row."""
+    return score_screener_metrics(
+        roce_pct=r.get("roce_pct"),
+        debt_to_equity=r.get("debt_to_equity"),
+        profit_cagr_3y=r.get("profit_cagr_3y") if "profit_cagr_3y" in r.index else None,
+        profit_cagr_5y=r.get("profit_cagr_5y") if "profit_cagr_5y" in r.index else None,
+        fy_higher=bool(r.get("fy_higher")),
+        yoy_q_higher=bool(r.get("yoy_q_higher")),
+        qoq_q_higher=bool(r.get("qoq_q_higher")),
+        stock_pe=r.get("stock_pe"),
+        cur_price=r.get("cur_price"),
+        intrinsic_value=r.get("intrinsic_value"),
+    )
+
+
 def _render_fundamental_scorecard_body(symbol: str) -> None:
     fund_df = load_fundamentals_df()
     match = fund_df[fund_df["symbol"] == symbol] if not fund_df.empty else pd.DataFrame()
 
     if match.empty:
-        with st.spinner(f"Fetching live Screener.in data for {symbol}..."):
-            updated = refresh_fundamentals_cache([symbol], ttl_days=7, max_new_fetches=1, pause_sec=0.0)
-            st.cache_data.clear()
-            match = updated[updated["symbol"] == symbol] if not updated.empty else pd.DataFrame()
+        try:
+            with st.spinner(f"Syncing {symbol} from Screener.in..."):
+                updated = refresh_fundamentals_cache([symbol], ttl_days=0, max_new_fetches=1, pause_sec=0.0)
+                st.cache_data.clear()
+                match = updated[updated["symbol"] == symbol] if not updated.empty else pd.DataFrame()
+        except Exception as exc:
+            st.warning(f"Could not retrieve Screener.in fundamentals for **{symbol}**: {exc}")
+            return
 
     if match.empty:
         st.warning(f"Could not retrieve Screener.in fundamentals for **{symbol}**.")
         return
 
     r = match.iloc[0]
-    rating = str(r.get("fund_rating", "N/A"))
-    score = float(r.get("fund_score", 0.0))
     scope = str(r.get("scope", "consolidated")).title()
+    roce_val = r.get("roce_pct")
+    de_val = r.get("debt_to_equity")
+    cagr_3y = r.get("profit_cagr_3y") if "profit_cagr_3y" in r.index else None
+    cagr_5y = r.get("profit_cagr_5y") if "profit_cagr_5y" in r.index else None
+    fy_ok = bool(r.get("fy_higher"))
+    yoy_ok = bool(r.get("yoy_q_higher"))
+    qoq_ok = bool(r.get("qoq_q_higher"))
+    pe_val = r.get("stock_pe")
+    cur_px = r.get("cur_price")
+    iv_val = r.get("intrinsic_value")
+
+    scored = _score_fund_row(r)
+    rating = scored["fund_rating"]
+    score = scored["fund_score"]
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Overall Rating", rating)
     c2.metric("Fundamental Score", f"{score:.1f} / 10")
-    c3.metric("ROCE %", f"{r['roce_pct']:.1f}%" if pd.notna(r.get("roce_pct")) else "N/A")
-    c4.metric("Stock P/E", f"{r['stock_pe']:.1f}" if pd.notna(r.get("stock_pe")) else "N/A")
+    c3.metric("ROCE %", f"{float(roce_val):.1f}%" if pd.notna(roce_val) else "N/A")
+    c4.metric("Stock P/E", f"{float(pe_val):.1f}" if pd.notna(pe_val) else "N/A")
 
     st.divider()
 
-    fy_ok = bool(r.get("fy_higher"))
-    yoy_ok = bool(r.get("yoy_q_higher"))
-    qoq_ok = bool(r.get("qoq_q_higher"))
-    de_val = r.get("debt_to_equity")
-    cur_px = r.get("cur_price")
-    iv_val = r.get("intrinsic_value")
+    roce_pts = scored["pts_roce"]
+    de_pts = scored["pts_de"]
+    growth_pts = scored["pts_growth"]
+    mom_pts = scored["pts_momentum"]
+    val_pts = scored["pts_valuation"]
+    best_cagr = scored["best_profit_cagr"]
 
-    de_status = (
-        f"✅ Low ({de_val:.2f})" if pd.notna(de_val) and de_val <= 0.5
-        else (f"⚠️ Moderate ({de_val:.2f})" if pd.notna(de_val) and de_val <= 1.0
-        else (f"❌ High ({de_val:.2f})" if pd.notna(de_val) else "N/A"))
+    roce_status = (
+        f"✅ Strong ({float(roce_val):.1f}%)" if pd.notna(roce_val) and float(roce_val) >= 20.0
+        else (f"✅ Good ({float(roce_val):.1f}%)" if pd.notna(roce_val) and float(roce_val) >= 15.0
+        else (f"⚠️ Moderate ({float(roce_val):.1f}%)" if pd.notna(roce_val) and float(roce_val) >= 10.0
+        else (f"❌ Low ({float(roce_val):.1f}%)" if pd.notna(roce_val) else "N/A")))
     )
 
-    if pd.notna(cur_px) and pd.notna(iv_val) and iv_val > 0:
-        disc_pct = (iv_val - cur_px) / iv_val * 100.0
-        if cur_px <= iv_val:
-            iv_status = f"✅ Below IV (+{disc_pct:.0f}% margin)"
-        elif cur_px <= iv_val * 1.15:
-            iv_status = f"⚠️ Near IV ({abs(disc_pct):.0f}% above)"
-        else:
-            iv_status = f"❌ Above IV ({abs(disc_pct):.0f}% premium)"
-    else:
-        iv_status = "N/A"
+    de_status = (
+        f"✅ Very Low ({float(de_val):.2f})" if pd.notna(de_val) and float(de_val) <= 0.3
+        else (f"✅ Low ({float(de_val):.2f})" if pd.notna(de_val) and float(de_val) <= 0.7
+        else (f"⚠️ Moderate ({float(de_val):.2f})" if pd.notna(de_val) and float(de_val) <= 1.0
+        else (f"⚠️ Elevated ({float(de_val):.2f})" if pd.notna(de_val) and float(de_val) <= 1.5
+        else (f"❌ High ({float(de_val):.2f})" if pd.notna(de_val) else "N/A"))))
+    )
+
+    cagr_3_txt = f"{float(cagr_3y):.0f}%" if pd.notna(cagr_3y) else "N/A"
+    cagr_5_txt = f"{float(cagr_5y):.0f}%" if pd.notna(cagr_5y) else "N/A"
+    growth_status = (
+        f"✅ Strong ({best_cagr:.0f}%)" if best_cagr is not None and best_cagr >= 15.0
+        else (f"✅ Healthy ({best_cagr:.0f}%)" if best_cagr is not None and best_cagr >= 10.0
+        else (f"⚠️ Modest ({best_cagr:.0f}%)" if best_cagr is not None and best_cagr >= 5.0
+        else (f"❌ Weak ({best_cagr:.0f}%)" if best_cagr is not None else "Not synced (click Re-sync)")))
+    )
+
+    mom_parts = [
+        f"FY/TTM {'✓' if fy_ok else '✗'}",
+        f"YoY Q {'✓' if yoy_ok else '✗'}",
+        f"QoQ Q {'✓' if qoq_ok else '✗'}",
+    ]
+    mom_status = "✅ All Passing" if mom_pts == 2.5 else ("⚠️ Partial" if mom_pts > 0 else "❌ Weak")
+
+    pe_txt = f"P/E {float(pe_val):.1f}" if pd.notna(pe_val) and float(pe_val) > 0 else "P/E N/A"
+    iv_txt = (
+        f"Px ₹{float(cur_px):,.1f} vs IV ₹{float(iv_val):,.1f}"
+        if pd.notna(cur_px) and pd.notna(iv_val) and float(iv_val) > 0
+        else "IV N/A"
+    )
+    val_status = (
+        "✅ Attractive" if val_pts == 1.5
+        else ("✅ Reasonable" if val_pts == 1.0 else ("⚠️ Stretched" if val_pts == 0.5 else "❌ Expensive / N/A"))
+    )
 
     rows = [
         {
-            "Criterion": "1. Current FY / TTM Profit > Prev FY Profit (3 pts)",
-            "Status": "✅ Pass" if fy_ok else "❌ Fail",
-            "Current": f"{r.get('curr_fy_label', '')}: {_fmt_cr(r.get('curr_fy_np'))}",
-            "Comparison": f"{r.get('prev_fy_label', '')}: {_fmt_cr(r.get('prev_fy_np'))}",
+            "Criterion": "1. Return on Capital (ROCE)",
+            "Points": f"{roce_pts:.1f} / 2.0",
+            "Status": roce_status,
+            "Current": f"ROCE = {float(roce_val):.1f}%" if pd.notna(roce_val) else "N/A",
+            "Benchmark": ">= 20% (2.0) | >= 15% (1.5) | >= 10% (1.0)",
         },
         {
-            "Criterion": "2. Latest QE Profit > Same QE Last Year (3 pts)",
-            "Status": "✅ Pass" if yoy_ok else "❌ Fail",
-            "Current": f"{r.get('latest_q_label', '')}: {_fmt_cr(r.get('latest_q_np'))}",
-            "Comparison": f"{r.get('yoy_q_label', '')}: {_fmt_cr(r.get('yoy_q_np'))}",
-        },
-        {
-            "Criterion": "3. Debt-to-Equity Ratio (2 pts)",
+            "Criterion": "2. Debt-to-Equity Ratio",
+            "Points": f"{de_pts:.1f} / 2.0",
             "Status": de_status,
-            "Current": f"D/E = {de_val:.2f}" if pd.notna(de_val) else "N/A",
-            "Comparison": "Target <= 0.50",
+            "Current": f"D/E = {float(de_val):.2f}" if pd.notna(de_val) else "N/A",
+            "Benchmark": "<= 0.3 (2.0) | <= 0.7 (1.5) | <= 1.0 (1.0) | <= 1.5 (0.5)",
         },
         {
-            "Criterion": "4. Latest QE Profit > Immediate Prev QE (1 pt)",
-            "Status": "✅ Pass" if qoq_ok else "❌ Fail",
-            "Current": f"{r.get('latest_q_label', '')}: {_fmt_cr(r.get('latest_q_np'))}",
-            "Comparison": f"{r.get('prev_q_label', '')}: {_fmt_cr(r.get('prev_q_np'))}",
+            "Criterion": "3. Long-Term Profit Growth (Best 3Y/5Y CAGR)",
+            "Points": f"{growth_pts:.1f} / 2.0",
+            "Status": growth_status,
+            "Current": f"3Y: {cagr_3_txt} | 5Y: {cagr_5_txt}",
+            "Benchmark": ">= 15% (2.0) | >= 10% (1.5) | >= 5% (1.0)",
         },
         {
-            "Criterion": "5. Price vs. Graham Intrinsic Value (1 pt)",
-            "Status": iv_status,
-            "Current": f"Price: ₹{cur_px:,.2f}" if pd.notna(cur_px) else "N/A",
-            "Comparison": f"Intrinsic Val: ₹{iv_val:,.2f}" if pd.notna(iv_val) else "N/A",
+            "Criterion": "4. Recent Earnings Momentum",
+            "Points": f"{mom_pts:.1f} / 2.5",
+            "Status": mom_status,
+            "Current": " | ".join(mom_parts),
+            "Benchmark": "FY/TTM (+1.0) + YoY Q (+1.0) + QoQ Q (+0.5)",
+        },
+        {
+            "Criterion": "5. Valuation (P/E or Price vs. IV)",
+            "Points": f"{val_pts:.1f} / 1.5",
+            "Status": val_status,
+            "Current": f"{pe_txt} | {iv_txt}",
+            "Benchmark": "PE<=20 or Px<=IV (1.5) | PE<=30 or <=1.15*IV (1.0) | PE<=45 (0.5)",
         },
     ]
     st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-    st.caption(f"Source: Screener.in ({scope})  |  [Open on Screener.in](https://www.screener.in/company/{symbol}/)")
+    st.caption(
+        f"Rating Thresholds: >=8.0 Excellent · >=6.0 Good · >=4.5 Fair · <4.5 Weak  |  "
+        f"Source: Screener.in ({scope})  |  [Open on Screener.in](https://www.screener.in/company/{symbol}/)"
+    )
 
 
 @st.dialog("Screener.in Fundamental Scorecard", width="large")
@@ -728,12 +810,13 @@ def render_weekly_chart(
     fund_df = load_fundamentals_df()
     fund_match = fund_df[fund_df["symbol"] == symbol] if not fund_df.empty else pd.DataFrame()
     fund_row = fund_match.iloc[0] if not fund_match.empty else None
-    fund_rating = str(fund_row.get("fund_rating") or "Unrated") if fund_row is not None else "Unrated"
-    fund_score_txt = (
-        f"{float(fund_row['fund_score']):.1f} / 10"
-        if (fund_row is not None and pd.notna(fund_row.get("fund_score")))
-        else "Not yet synced"
-    )
+    if fund_row is not None:
+        fund_scored = _score_fund_row(fund_row)
+        fund_rating = fund_scored["fund_rating"]
+        fund_score_txt = f"{fund_scored['fund_score']:.1f} / 10"
+    else:
+        fund_rating = "Unrated"
+        fund_score_txt = "Not yet synced"
     fund_color_map = {
         "Excellent": "#7EC4A6",
         "Good": "#82B8D9",
@@ -838,25 +921,51 @@ def render_weekly_chart(
     else:
         st.caption("No active trigger signals detected on this weekly bar.")
 
-    # Row 4: Key Fundamentals Snapshot Inline + Scorecard Button
-    f_snap_col, f_btn_col = st.columns([4.2, 1.3], vertical_alignment="center")
-    if fund_row is not None:
+    # Row 4: Key Fundamentals Snapshot Inline + Sync / Scorecard Controls
+    scope_key = "modal" if in_dialog else "page"
+    is_uncached = (fund_row is None) or (fund_rating == "Unrated")
+    if is_uncached:
+        f_snap_col, f_sync_col = st.columns([3.7, 1.8], vertical_alignment="center")
+        f_snap_col.caption("**Fundamentals Snapshot:** Not yet cached from Screener.in.")
+        if f_sync_col.button(
+            f"Sync Fundamentals ({symbol})",
+            type="primary",
+            use_container_width=True,
+            key=f"sync_fund_{scope_key}_{symbol}_{last_wk}",
+        ):
+            _sync_single_symbol_fundamentals(symbol)
+    else:
         roce_txt = f"{float(fund_row['roce_pct']):.1f}%" if pd.notna(fund_row.get("roce_pct")) else "N/A"
         pe_txt = f"{float(fund_row['stock_pe']):.1f}" if pd.notna(fund_row.get("stock_pe")) else "N/A"
         de_txt = f"{float(fund_row['debt_to_equity']):.2f}" if pd.notna(fund_row.get("debt_to_equity")) else "N/A"
         mcap_txt = _fmt_cr(fund_row.get("mcap_cr"))
-        f_snap_col.caption(
-            f"**Fundamentals Snapshot:** Rating **{fund_rating}** ({fund_score_txt})  |  "
-            f"ROCE **{roce_txt}**  |  P/E **{pe_txt}**  |  D/E **{de_txt}**  |  MCap **{mcap_txt}**"
-        )
-    else:
-        f_snap_col.caption("**Fundamentals Snapshot:** Not yet cached from Screener.in.")
-
-    if not in_dialog:
-        if f_btn_col.button("View Full Scorecard", use_container_width=True, key=f"sc_btn_{symbol}_{last_wk}"):
-            show_fundamental_modal(symbol)
-    else:
-        f_btn_col.caption("Expand scorecard below ↓")
+        if not in_dialog:
+            f_snap_col, f_resync_col, f_btn_col = st.columns([3.5, 0.85, 1.25], vertical_alignment="center")
+            f_snap_col.caption(
+                f"**Fundamentals Snapshot:** Rating **{fund_rating}** ({fund_score_txt})  |  "
+                f"ROCE **{roce_txt}**  |  P/E **{pe_txt}**  |  D/E **{de_txt}**  |  MCap **{mcap_txt}**"
+            )
+            if f_resync_col.button(
+                "Re-sync",
+                use_container_width=True,
+                key=f"resync_fund_{scope_key}_{symbol}_{last_wk}",
+            ):
+                _sync_single_symbol_fundamentals(symbol)
+            if f_btn_col.button("View Full Scorecard", use_container_width=True, key=f"sc_btn_{symbol}_{last_wk}"):
+                show_fundamental_modal(symbol)
+        else:
+            f_snap_col, f_resync_col, f_btn_col = st.columns([3.6, 0.85, 1.15], vertical_alignment="center")
+            f_snap_col.caption(
+                f"**Fundamentals Snapshot:** Rating **{fund_rating}** ({fund_score_txt})  |  "
+                f"ROCE **{roce_txt}**  |  P/E **{pe_txt}**  |  D/E **{de_txt}**  |  MCap **{mcap_txt}**"
+            )
+            if f_resync_col.button(
+                "Re-sync",
+                use_container_width=True,
+                key=f"resync_fund_{scope_key}_{symbol}_{last_wk}",
+            ):
+                _sync_single_symbol_fundamentals(symbol)
+            f_btn_col.caption("Expand scorecard below ↓")
 
     # Row 5: Weekly Structure Chart
     plot_df = struct_view.tail(120).copy()
@@ -1428,6 +1537,16 @@ def main() -> None:
     scan_df, briefs_df, hist_df = load_scan_tables()
     fund_df = load_fundamentals_df()
     portfolio_alerts_df = load_portfolio_alerts_df()
+
+    all_scanned_syms = sorted(scan_df["symbol"].dropna().unique().tolist()) if not scan_df.empty else []
+    if all_scanned_syms:
+        ql_options = ["— Select any NSE stock —"] + all_scanned_syms
+        ql_pick = st.sidebar.selectbox("Quick Lookup (Any Scanned Stock)", ql_options, key="sidebar_quick_lookup")
+        if ql_pick == "— Select any NSE stock —":
+            st.session_state["_last_quick_lookup"] = ""
+        elif st.session_state.get("_last_quick_lookup") != ql_pick:
+            st.session_state["_last_quick_lookup"] = ql_pick
+            _jump_to_stock(ql_pick)
 
     if page == "1. Daily Command Center":
         _render_portfolio_critical_updates(portfolio_alerts_df)

@@ -56,6 +56,136 @@ def _parse_table_row(soup: BeautifulSoup, section_id: str, row_prefix: str) -> t
     return headers, []
 
 
+def _parse_ranges_table(soup: BeautifulSoup, heading_prefix: str) -> dict[str, float | None]:
+    """Parse Screener.in ranges-table blocks such as Compounded Profit Growth."""
+    sections = []
+    pl_sec = soup.find("section", id="profit-loss")
+    if pl_sec is not None:
+        sections.extend(pl_sec.select("table.ranges-table"))
+    sections.extend(soup.select("table.ranges-table"))
+
+    seen_ids: set[int] = set()
+    for tbl in sections:
+        if id(tbl) in seen_ids:
+            continue
+        seen_ids.add(id(tbl))
+        th = tbl.select_one("th")
+        if not th or not th.get_text(strip=True).lower().startswith(heading_prefix.lower()):
+            continue
+        parsed: dict[str, float | None] = {}
+        for tr in tbl.select("tbody tr, tr"):
+            tds = tr.find_all("td")
+            if len(tds) >= 2:
+                key = tds[0].get_text(strip=True).rstrip(":").strip().lower()
+                parsed[key] = _to_float(tds[1].get_text(strip=True))
+        return parsed
+    return {}
+
+
+def _is_valid_num(val: object) -> bool:
+    if val is None:
+        return False
+    try:
+        return not pd.isna(val)
+    except Exception:
+        return True
+
+
+def score_screener_metrics(
+    roce_pct: float | None = None,
+    debt_to_equity: float | None = None,
+    profit_cagr_3y: float | None = None,
+    profit_cagr_5y: float | None = None,
+    fy_higher: bool = False,
+    yoy_q_higher: bool = False,
+    qoq_q_higher: bool = False,
+    stock_pe: float | None = None,
+    cur_price: float | None = None,
+    intrinsic_value: float | None = None,
+) -> dict[str, Any]:
+    """Compute balanced 10-point fundamental rubric and individual pillar breakdown."""
+    # 1. Return on Capital / ROCE (max 2.0)
+    roce_pts = 0.0
+    if _is_valid_num(roce_pct):
+        roce_val = float(roce_pct)
+        if roce_val >= 20.0:
+            roce_pts = 2.0
+        elif roce_val >= 15.0:
+            roce_pts = 1.5
+        elif roce_val >= 10.0:
+            roce_pts = 1.0
+
+    # 2. Debt-to-Equity (max 2.0)
+    de_pts = 0.0
+    if _is_valid_num(debt_to_equity):
+        de_val = float(debt_to_equity)
+        if de_val <= 0.3:
+            de_pts = 2.0
+        elif de_val <= 0.7:
+            de_pts = 1.5
+        elif de_val <= 1.0:
+            de_pts = 1.0
+        elif de_val <= 1.5:
+            de_pts = 0.5
+
+    # 3. Long-Term Profit Growth — best of 3Y / 5Y CAGR (max 2.0)
+    cagr_candidates = [float(v) for v in (profit_cagr_3y, profit_cagr_5y) if _is_valid_num(v)]
+    best_cagr = max(cagr_candidates) if cagr_candidates else None
+    growth_pts = 0.0
+    if best_cagr is not None:
+        if best_cagr >= 15.0:
+            growth_pts = 2.0
+        elif best_cagr >= 10.0:
+            growth_pts = 1.5
+        elif best_cagr >= 5.0:
+            growth_pts = 1.0
+
+    # 4. Recent Earnings Momentum (max 2.5)
+    momentum_pts = (
+        (1.0 if bool(fy_higher) else 0.0)
+        + (1.0 if bool(yoy_q_higher) else 0.0)
+        + (0.5 if bool(qoq_q_higher) else 0.0)
+    )
+
+    # 5. Valuation — P/E or Price vs. IV (max 1.5)
+    pe_ok = _is_valid_num(stock_pe) and float(stock_pe) > 0.0
+    pe_val = float(stock_pe) if pe_ok else None
+    iv_ok = _is_valid_num(intrinsic_value) and float(intrinsic_value) > 0.0 and _is_valid_num(cur_price)
+    px_val = float(cur_price) if iv_ok else None
+    iv_val = float(intrinsic_value) if iv_ok else None
+
+    val_pts = 0.0
+    price_below_iv = bool(iv_ok and px_val <= iv_val)
+    if (pe_val is not None and pe_val <= 20.0) or (iv_ok and px_val <= iv_val):
+        val_pts = 1.5
+    elif (pe_val is not None and pe_val <= 30.0) or (iv_ok and px_val <= iv_val * 1.15):
+        val_pts = 1.0
+    elif pe_val is not None and pe_val <= 45.0:
+        val_pts = 0.5
+
+    total = round(roce_pts + de_pts + growth_pts + momentum_pts + val_pts, 1)
+    if total >= 8.0:
+        rating = "Excellent"
+    elif total >= 6.0:
+        rating = "Good"
+    elif total >= 4.5:
+        rating = "Fair"
+    else:
+        rating = "Weak"
+
+    return {
+        "fund_rating": rating,
+        "fund_score": total,
+        "best_profit_cagr": best_cagr,
+        "price_below_iv": price_below_iv,
+        "pts_roce": roce_pts,
+        "pts_de": de_pts,
+        "pts_growth": growth_pts,
+        "pts_momentum": momentum_pts,
+        "pts_valuation": val_pts,
+    }
+
+
 def fetch_screener_symbol(symbol: str, session: requests.Session | None = None) -> dict[str, Any] | None:
     sess = session or requests.Session()
     soup = None
@@ -104,8 +234,17 @@ def fetch_screener_symbol(symbol: str, session: requests.Session | None = None) 
     stock_pe = ratios.get("Stock P/E")
     book_val = ratios.get("Book Value")
     roce = ratios.get("ROCE")
+    if roce is None:
+        roce = ratios.get("ROCE %")
+    if roce is None:
+        _, roce_vals = _parse_table_row(soup, "ratios", "ROCE")
+        roce = next((v for v in reversed(roce_vals) if v is not None), None)
     roe = ratios.get("ROE")
     mcap_cr = ratios.get("Market Cap")
+
+    cagr_map = _parse_ranges_table(soup, "Compounded Profit Growth")
+    profit_cagr_3y = next((cagr_map[k] for k in ("3 years", "3 yrs", "3y") if k in cagr_map), None)
+    profit_cagr_5y = next((cagr_map[k] for k in ("5 years", "5 yrs", "5y") if k in cagr_map), None)
 
     intrinsic_val = ratios.get("Intrinsic Value")
     if intrinsic_val is None and cur_price and stock_pe and book_val and stock_pe > 0 and book_val > 0:
@@ -148,46 +287,29 @@ def fetch_screener_symbol(symbol: str, session: requests.Session | None = None) 
         net_worth = eq_latest + res_latest
         debt_to_equity = round(bor_latest / net_worth, 2) if net_worth > 0 else 99.0
 
-    # Score on 10-point scale
-    pts = 0.0
+    # Score on balanced 10-point rubric
     fy_higher = (curr_fy_np is not None and prev_fy_np is not None and curr_fy_np > prev_fy_np)
     yoy_q_higher = (latest_q_np is not None and yoy_q_np is not None and latest_q_np > yoy_q_np)
     qoq_q_higher = (latest_q_np is not None and prev_q_np is not None and latest_q_np > prev_q_np)
 
-    if fy_higher:
-        pts += 3.0
-    if yoy_q_higher:
-        pts += 3.0
-    if debt_to_equity is not None:
-        if debt_to_equity <= 0.5:
-            pts += 2.0
-        elif debt_to_equity <= 1.0:
-            pts += 1.0
-    if qoq_q_higher:
-        pts += 1.0
-
-    price_below_iv = False
-    if cur_price is not None and intrinsic_val is not None and intrinsic_val > 0:
-        if cur_price <= intrinsic_val:
-            pts += 1.0
-            price_below_iv = True
-        elif cur_price <= intrinsic_val * 1.15:
-            pts += 0.5
-
-    if pts >= 8.5:
-        rating = "Excellent"
-    elif pts >= 6.5:
-        rating = "Good"
-    elif pts >= 4.5:
-        rating = "Fair"
-    else:
-        rating = "Weak"
+    scored = score_screener_metrics(
+        roce_pct=roce,
+        debt_to_equity=debt_to_equity,
+        profit_cagr_3y=profit_cagr_3y,
+        profit_cagr_5y=profit_cagr_5y,
+        fy_higher=fy_higher,
+        yoy_q_higher=yoy_q_higher,
+        qoq_q_higher=qoq_q_higher,
+        stock_pe=stock_pe,
+        cur_price=cur_price,
+        intrinsic_value=intrinsic_val,
+    )
 
     return {
         "symbol": symbol,
         "scope": used_scope,
-        "fund_rating": rating,
-        "fund_score": round(pts, 1),
+        "fund_rating": scored["fund_rating"],
+        "fund_score": scored["fund_score"],
         "fy_higher": fy_higher,
         "curr_fy_label": curr_fy_label,
         "curr_fy_np": curr_fy_np,
@@ -204,12 +326,20 @@ def fetch_screener_symbol(symbol: str, session: requests.Session | None = None) 
         "debt_to_equity": debt_to_equity,
         "cur_price": cur_price,
         "intrinsic_value": intrinsic_val,
-        "price_below_iv": price_below_iv,
+        "price_below_iv": scored["price_below_iv"],
         "stock_pe": stock_pe,
         "book_value": book_val,
         "roce_pct": roce,
         "roe_pct": roe,
         "mcap_cr": mcap_cr,
+        "profit_cagr_3y": profit_cagr_3y,
+        "profit_cagr_5y": profit_cagr_5y,
+        "best_profit_cagr": scored["best_profit_cagr"],
+        "pts_roce": scored["pts_roce"],
+        "pts_de": scored["pts_de"],
+        "pts_growth": scored["pts_growth"],
+        "pts_momentum": scored["pts_momentum"],
+        "pts_valuation": scored["pts_valuation"],
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -225,7 +355,7 @@ def refresh_fundamentals_cache(symbols: list[str], ttl_days: int = 7, max_new_fe
     cutoff = now - timedelta(days=ttl_days)
 
     fresh_syms: set[str] = set()
-    if not cache_df.empty and "updated_at" in cache_df.columns:
+    if ttl_days > 0 and not cache_df.empty and "updated_at" in cache_df.columns:
         ts = pd.to_datetime(cache_df["updated_at"], errors="coerce", utc=True)
         fresh_syms = set(cache_df.loc[ts >= cutoff, "symbol"].astype(str))
 
