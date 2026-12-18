@@ -14,7 +14,12 @@ from src.core.indicators import (
     compute_rsi_sd_zones,
     pine_ema,
 )
-from src.core.structure_engine import build_market_structure, build_obstacle_ladder
+from src.core.structure_engine import (
+    LevelCluster,
+    StructuralLevel,
+    build_market_structure,
+    extract_bar_levels,
+)
 from src.core.weekly_candles import _resolve_ohlc_columns
 from src.core.zone_registry import build_zone_history
 from src.scanner.event_engine import detect_events
@@ -267,6 +272,89 @@ def _evaluate_daily_structure(daily_df: pd.DataFrame, price_mode: str = "split_o
     return tags, notes, sev
 
 
+def _cluster_side_levels(
+    items: list[StructuralLevel],
+    close: float,
+    atr: float,
+    band: float,
+    side: str,
+) -> list[LevelCluster]:
+    clusters: list[LevelCluster] = []
+    for lv in items:
+        if not clusters or abs(lv.price - clusters[-1].cluster_mid) > band:
+            idx = len(clusters) + 1
+            clusters.append(
+                LevelCluster(
+                    cluster_id=f"{side}_{idx}",
+                    side=side,
+                    cluster_low=lv.price,
+                    cluster_high=lv.price,
+                    cluster_mid=lv.price,
+                    family_count=1,
+                    families=[lv.family],
+                    level_ids=[lv.level_id],
+                    dist_atr=abs(close - lv.price) / atr,
+                )
+            )
+            continue
+
+        cur = clusters[-1]
+        cur.cluster_low = min(cur.cluster_low, lv.price)
+        cur.cluster_high = max(cur.cluster_high, lv.price)
+        cur.cluster_mid = (cur.cluster_low + cur.cluster_high) / 2.0
+        if lv.family not in cur.families:
+            cur.families.append(lv.family)
+        cur.family_count = len(cur.families)
+        cur.level_ids.append(lv.level_id)
+        cur.dist_atr = abs(close - cur.cluster_mid) / atr
+    return clusters
+
+
+def _compute_portfolio_levels(
+    row: pd.Series,
+    active_zones: list[Any],
+    merge_band_atr: float = 0.35,
+) -> dict[str, float]:
+    """Compute portfolio weekly SL and overhead targets with minimum ATR/% headroom."""
+    close = float(row["close"])
+    bar_low = float(row["low"])
+    atr = float(row["atr_14"]) if pd.notna(row.get("atr_14")) and row["atr_14"] > 0 else max(close * 0.03, 1e-6)
+    band = merge_band_atr * atr
+
+    all_levels = extract_bar_levels(row, active_zones)
+    supports = sorted([lv for lv in all_levels if lv.price <= close], key=lambda x: x.price, reverse=True)
+    resistances = sorted([lv for lv in all_levels if lv.price > close], key=lambda x: x.price)
+
+    sup_clusters = _cluster_side_levels(supports, close, atr, band, "SUPPORT")
+    res_clusters = _cluster_side_levels(resistances, close, atr, band, "RESISTANCE")
+
+    min_sup_gap = max(0.35 * atr, 0.01 * close)
+    s_sl = next((c for c in sup_clusters if c.cluster_low <= close - min_sup_gap), None)
+    if s_sl is None and sup_clusters:
+        s_sl = sup_clusters[0]
+    raw_sl = (min(bar_low, s_sl.cluster_low) - 0.25 * atr) if s_sl else (bar_low - 0.25 * atr)
+    min_stop_floor = close - max(0.75 * atr, 0.025 * close)
+    suggested_sl = round(min(raw_sl, min_stop_floor), 2)
+
+    min_t1_px = close + max(1.0 * atr, 0.03 * close)
+    valid_res = [r for r in res_clusters if r.cluster_low >= min_t1_px]
+    fallback_step = max(1.5 * atr, 0.05 * close)
+    t1 = round(valid_res[0].cluster_low, 2) if valid_res else round(close + fallback_step, 2)
+
+    r2 = next((r for r in valid_res if r.cluster_low >= t1 + 0.5 * atr), None)
+    t2 = round(r2.cluster_low, 2) if r2 else round(t1 + fallback_step, 2)
+
+    r3 = next((r for r in valid_res if r.cluster_low >= t2 + 0.5 * atr), None)
+    t3 = round(r3.cluster_low, 2) if r3 else round(t2 + fallback_step, 2)
+
+    return {
+        "suggested_sl": suggested_sl,
+        "target_1": t1,
+        "target_2": t2,
+        "target_3": t3,
+    }
+
+
 def evaluate_symbol_portfolio_health(
     symbol: str,
     isin: str | None,
@@ -320,28 +408,29 @@ def evaluate_symbol_portfolio_health(
             wk_events = [e for e in events if e.week_start == last_wk]
             ev_types = {e.event_type for e in wk_events}
 
-            ladder = build_obstacle_ladder(last, snaps[-1], merge_band_atr=tol["sr_cluster_merge_band"])
+            levels = _compute_portfolio_levels(last, snaps[-1], merge_band_atr=tol["sr_cluster_merge_band"])
+            prev_levels = (
+                _compute_portfolio_levels(prev, snaps[-2], merge_band_atr=tol["sr_cluster_merge_band"])
+                if prev is not None and len(snaps) >= 2
+                else None
+            )
             close_px = round(float(last["close"]), 2)
             weekly_regime = str(last["st_regime"])
-            sug_sl = float(ladder["suggested_sl"]) if pd.notna(ladder.get("suggested_sl")) else np.nan
-            sug_t1 = float(ladder["suggested_t1"]) if pd.notna(ladder.get("suggested_t1")) else np.nan
-            sug_t2 = float(ladder["suggested_t2"]) if pd.notna(ladder.get("suggested_t2")) else np.nan
-            sug_t3 = float(ladder["suggested_t3"]) if pd.notna(ladder.get("suggested_t3")) else np.nan
+            sug_sl = levels["suggested_sl"]
+            sug_t1 = levels["target_1"]
 
-            # 1. Support / SL breakdown
-            s1 = ladder.get("nearest_support_1")
-            sl_breach = pd.notna(sug_sl) and close_px <= sug_sl
+            # 1. Support / SL breakdown (SL_BREAKDOWN only on SL breach; upper-floor breaks -> FLOOR_BREAK)
+            sl_ref = prev_levels["suggested_sl"] if prev_levels is not None else sug_sl
+            sl_breach = pd.notna(sl_ref) and close_px <= sl_ref
             floor_break = "OPEN_BELOW_FLOOR" in ev_types or "SUPPORT_BREAKDOWN" in ev_types
-            s1_breach = s1 is not None and close_px < float(s1.cluster_low)
-            if sl_breach or floor_break or s1_breach:
+            if sl_breach:
                 tags.append("SL_BREAKDOWN")
-                if sl_breach:
-                    reasons.append(f"Weekly close ₹{close_px:.2f} breached SL ₹{sug_sl:.2f}")
-                elif s1_breach:
-                    reasons.append(f"Closed below support {s1.level_ids[0]} ({s1.cluster_low:.2f})")
-                else:
-                    reasons.append("Weekly support floor breakdown detected")
+                reasons.append(f"Weekly close ₹{close_px:.2f} breached SL ₹{sl_ref:.2f}")
                 severity = _upgrade_severity(severity, "CRITICAL")
+            elif floor_break:
+                tags.append("FLOOR_BREAK")
+                reasons.append(f"Weekly support floor breakdown above SL (₹{sug_sl:.2f})")
+                severity = _upgrade_severity(severity, "HIGH")
 
             # 2. Weekly trend flip
             prev_reg = str(prev["st_regime"]) if prev is not None else weekly_regime
@@ -374,19 +463,24 @@ def evaluate_symbol_portfolio_health(
                     reasons.append(f"Bullish EMA cross ({', '.join(ema_bull)})")
                 severity = _upgrade_severity(severity, "MEDIUM")
 
-            # 3. Target hit
-            if pd.notna(sug_t3) and close_px >= sug_t3:
-                tags.append("TARGET_HIT")
-                reasons.append(f"Target T3 hit (₹{sug_t3:.2f})")
-                severity = _upgrade_severity(severity, "HIGH")
-            elif pd.notna(sug_t2) and close_px >= sug_t2:
-                tags.append("TARGET_HIT")
-                reasons.append(f"Target T2 hit (₹{sug_t2:.2f})")
-                severity = _upgrade_severity(severity, "MEDIUM")
-            elif pd.notna(sug_t1) and close_px >= sug_t1:
-                tags.append("TARGET_HIT")
-                reasons.append(f"Target T1 hit (₹{sug_t1:.2f})")
-                severity = _upgrade_severity(severity, "MEDIUM")
+            # 3. Target hit (prior-week crossing: prev_close < prev_t <= close)
+            if prev is not None and prev_levels is not None:
+                prev_close = float(prev["close"])
+                prev_t1 = prev_levels["target_1"]
+                prev_t2 = prev_levels["target_2"]
+                prev_t3 = prev_levels["target_3"]
+                if prev_close < prev_t3 <= close_px:
+                    tags.append("TARGET_HIT")
+                    reasons.append(f"Target T3 hit (₹{prev_t3:.2f})")
+                    severity = _upgrade_severity(severity, "HIGH")
+                elif prev_close < prev_t2 <= close_px:
+                    tags.append("TARGET_HIT")
+                    reasons.append(f"Target T2 hit (₹{prev_t2:.2f})")
+                    severity = _upgrade_severity(severity, "MEDIUM")
+                elif prev_close < prev_t1 <= close_px:
+                    tags.append("TARGET_HIT")
+                    reasons.append(f"Target T1 hit (₹{prev_t1:.2f})")
+                    severity = _upgrade_severity(severity, "MEDIUM")
 
             # 4. Fresh supply/demand zone interaction
             zone_hits = sorted(ev_types & _ZONE_INTERACTION_EVENTS)
@@ -433,7 +527,7 @@ def evaluate_symbol_portfolio_health(
     dedup_tags = list(dict.fromkeys(tags))
     alert_type = ", ".join(dedup_tags) if dedup_tags else "HOLD"
     summary = " | ".join(dict.fromkeys(reasons)) if reasons else f"Intact weekly structure ({weekly_regime})"
-    is_critical = severity in {"CRITICAL", "HIGH"} or bool(dedup_tags)
+    is_critical = severity in {"CRITICAL", "HIGH"}
 
     return {
         "symbol": symbol,
