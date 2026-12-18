@@ -202,6 +202,60 @@ def _inject_custom_css() -> None:
         .dd-pill-bull { background: rgba(94, 158, 132, 0.16); color: #8DD1B4; border-color: rgba(126, 196, 166, 0.32); }
         .dd-pill-bear { background: rgba(181, 101, 101, 0.18); color: #E09B9B; border-color: rgba(201, 130, 130, 0.32); }
         .dd-pill-warn { background: rgba(194, 155, 82, 0.16); color: #DFBE7E; border-color: rgba(212, 178, 112, 0.32); }
+        .fh-panel {
+            background: #181F2C;
+            border: 1px solid #2A3447;
+            border-radius: 10px;
+            padding: 12px 14px;
+            margin: 0.35rem 0 0.95rem 0;
+        }
+        .fh-metrics-grid {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 10px;
+            margin-bottom: 10px;
+        }
+        @media (max-width: 980px) {
+            .fh-metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        }
+        .fh-mcard {
+            background: #1E2738;
+            border: 1px solid #2C384E;
+            border-radius: 8px;
+            padding: 9px 11px;
+        }
+        .fh-growth-grid {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 8px 12px;
+            padding: 10px 12px;
+            background: #141A25;
+            border: 1px solid #253044;
+            border-radius: 8px;
+            margin-bottom: 10px;
+        }
+        @media (max-width: 980px) {
+            .fh-growth-grid { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+        }
+        .fh-g-title {
+            font-size: 11px;
+            color: #9FB0C7;
+            font-weight: 600;
+            margin-bottom: 2px;
+        }
+        .fh-g-val {
+            font-size: 12.5px;
+            color: #DCE4EE;
+            line-height: 1.35;
+        }
+        .fh-why-row {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 7px;
+            font-size: 12px;
+            color: #9FB0C7;
+        }
         </style>
         """,
         unsafe_allow_html=True,
@@ -755,6 +809,233 @@ def _render_deep_dive_events_section(
             st.dataframe(pd.DataFrame([vars(e) for e in recent_evs[-recent_limit:]]), use_container_width=True, hide_index=True)
 
 
+def _fmt_cr_compact(val: object) -> str:
+    if val is None or pd.isna(val):
+        return "N/A"
+    v = float(val)
+    return f"₹{v:,.1f} Cr" if abs(v) < 100 else f"₹{v:,.0f} Cr"
+
+
+def _fmt_transition_cell(
+    title: str,
+    old_label: object,
+    old_val: object,
+    new_label: object,
+    new_val: object,
+) -> str:
+    if old_val is None or new_val is None or pd.isna(old_val) or pd.isna(new_val):
+        return (
+            f"<div><div class='fh-g-title'>{html.escape(title)}</div>"
+            f"<div class='fh-g-val' style='color:#64748B;'>Not yet synced (click Re-sync)</div></div>"
+        )
+    o_v = float(old_val)
+    n_v = float(new_val)
+    o_lbl = str(old_label or "").strip()
+    n_lbl = str(new_label or "").strip()
+    if o_v != 0:
+        pct = (n_v - o_v) / abs(o_v) * 100.0
+        pct_txt = f"({pct:+.1f}%)"
+    else:
+        pct_txt = "(N/A)"
+    col = "#7EC4A6" if n_v > o_v else ("#E09B9B" if n_v < o_v else "#9FB0C7")
+    o_str = f"{o_lbl} {_fmt_cr_compact(o_v)}".strip()
+    n_str = f"{n_lbl} {_fmt_cr_compact(n_v)}".strip()
+    return (
+        f"<div><div class='fh-g-title'>{html.escape(title)}</div>"
+        f"<div class='fh-g-val'>{html.escape(o_str)} → {html.escape(n_str)} "
+        f"<span style='color:{col};font-weight:700;'>{html.escape(pct_txt)}</span></div></div>"
+    )
+
+
+def _render_fundamental_health_panel(
+    symbol: str,
+    close_px: float,
+    fund_row: pd.Series | None,
+    fund_rating: str,
+    last_wk: str,
+    in_dialog: bool,
+) -> None:
+    scope_key = "modal" if in_dialog else "page"
+    is_uncached = (fund_row is None) or (fund_rating == "Unrated")
+
+    if is_uncached:
+        hdr_col, btn_col = st.columns([3.8, 1.7], vertical_alignment="center")
+        hdr_col.markdown("#### Fundamental Health — Unrated")
+        if btn_col.button(
+            f"Sync Fundamentals ({symbol})",
+            type="primary",
+            use_container_width=True,
+            key=f"sync_fund_{scope_key}_{symbol}_{last_wk}",
+        ):
+            _sync_single_symbol_fundamentals(symbol)
+        st.markdown(
+            "<div class='fh-panel' style='color:#9FB0C7;font-size:13px;'>"
+            "Not yet cached from Screener.in. Click <strong>Sync Fundamentals</strong> above to load "
+            "Intrinsic Value, Capital Returns, Sales &amp; Profit Growth, and the 10-point score."
+            "</div>",
+            unsafe_allow_html=True,
+        )
+        return
+
+    scored = _score_fund_row(fund_row)
+    score = scored["fund_score"]
+    rating = scored["fund_rating"]
+
+    if not in_dialog:
+        hdr_col, resync_col, sc_col = st.columns([3.5, 0.85, 1.25], vertical_alignment="center")
+        hdr_col.markdown(f"#### Fundamental Health — {rating} ({score:.1f} / 10)")
+        if resync_col.button("Re-sync", use_container_width=True, key=f"resync_fund_{scope_key}_{symbol}_{last_wk}"):
+            _sync_single_symbol_fundamentals(symbol)
+        if sc_col.button("View Full Scorecard", use_container_width=True, key=f"sc_btn_{symbol}_{last_wk}"):
+            show_fundamental_modal(symbol)
+    else:
+        hdr_col, resync_col, sc_col = st.columns([3.6, 0.85, 1.15], vertical_alignment="center")
+        hdr_col.markdown(f"#### Fundamental Health — {rating} ({score:.1f} / 10)")
+        if resync_col.button("Re-sync", use_container_width=True, key=f"resync_fund_{scope_key}_{symbol}_{last_wk}"):
+            _sync_single_symbol_fundamentals(symbol)
+        sc_col.caption("Full scorecard below ↓")
+
+    # Card 1: Intrinsic Value
+    iv_raw = fund_row.get("intrinsic_value")
+    if pd.notna(iv_raw) and float(iv_raw) > 0:
+        iv_v = float(iv_raw)
+        iv_val_str = f"₹{iv_v:,.0f}"
+        if close_px > 0:
+            up_pct = (iv_v - close_px) / close_px * 100.0
+            if close_px <= iv_v:
+                iv_sub = f"+{up_pct:.1f}% upside vs ₹{close_px:,.2f}"
+                iv_col = "#7EC4A6"
+            elif close_px <= iv_v * 1.15:
+                iv_sub = f"{up_pct:.1f}% vs ₹{close_px:,.2f} (near IV)"
+                iv_col = "#D4B270"
+            else:
+                iv_sub = f"{up_pct:.1f}% downside vs ₹{close_px:,.2f}"
+                iv_col = "#E09B9B"
+        else:
+            iv_sub, iv_col = "Screener Graham IV", "#9FB0C7"
+    else:
+        iv_val_str, iv_sub, iv_col = "N/A", "Insufficient EPS/Book data", "#9FB0C7"
+
+    # Card 2: Valuation
+    pe_raw = fund_row.get("stock_pe")
+    mcap_raw = fund_row.get("mcap_cr")
+    pe_str = f"P/E {float(pe_raw):.1f}" if pd.notna(pe_raw) and float(pe_raw) > 0 else "P/E N/A"
+    mcap_str = f"MCap ₹{float(mcap_raw):,.0f} Cr" if pd.notna(mcap_raw) else "MCap N/A"
+
+    # Card 3: Capital Returns
+    roce_raw = fund_row.get("roce_pct")
+    roe_raw = fund_row.get("roe_pct")
+    roce_str = f"ROCE {float(roce_raw):.1f}%" if pd.notna(roce_raw) else "ROCE N/A"
+    roe_str = f"ROE {float(roe_raw):.1f}%" if pd.notna(roe_raw) else "ROE N/A"
+
+    # Card 4: Balance Sheet
+    de_raw = fund_row.get("debt_to_equity")
+    if pd.notna(de_raw):
+        de_v = float(de_raw)
+        de_str = f"D/E {de_v:.2f}"
+        if de_v <= 0.7:
+            de_sub, de_col = "Low Debt", "#7EC4A6"
+        elif de_v <= 1.5:
+            de_sub, de_col = "Moderate", "#D4B270"
+        else:
+            de_sub, de_col = "High Leverage", "#E09B9B"
+    else:
+        de_str, de_sub, de_col = "D/E N/A", "Unavailable", "#9FB0C7"
+
+    # Row 2: Growth & Momentum cells
+    lq_lbl = fund_row.get("latest_q_label", "")
+    pq_lbl = fund_row.get("prev_q_label", "")
+    yq_lbl = fund_row.get("yoy_q_label", "")
+    cfy_lbl = fund_row.get("curr_fy_label", "")
+    pfy_lbl = fund_row.get("prev_fy_label", "")
+
+    c_qoq_sales = _fmt_transition_cell(
+        "Quarterly Sales (QoQ)", pq_lbl, fund_row.get("prev_q_sales"), lq_lbl, fund_row.get("latest_q_sales")
+    )
+    c_yoy_sales = _fmt_transition_cell(
+        "Quarterly Sales (YoY)", yq_lbl, fund_row.get("yoy_q_sales"), lq_lbl, fund_row.get("latest_q_sales")
+    )
+    c_qoq_np = _fmt_transition_cell(
+        "Quarterly Profit (QoQ)", pq_lbl, fund_row.get("prev_q_np"), lq_lbl, fund_row.get("latest_q_np")
+    )
+    c_yoy_np = _fmt_transition_cell(
+        "Quarterly Profit (YoY)", yq_lbl, fund_row.get("yoy_q_np"), lq_lbl, fund_row.get("latest_q_np")
+    )
+    c_fy_np = _fmt_transition_cell(
+        "Annual / TTM Profit", pfy_lbl, fund_row.get("prev_fy_np"), cfy_lbl, fund_row.get("curr_fy_np")
+    )
+
+    cagr3 = fund_row.get("profit_cagr_3y")
+    cagr5 = fund_row.get("profit_cagr_5y")
+    best_cagr = scored["best_profit_cagr"]
+    c3_txt = f"{float(cagr3):.0f}%" if pd.notna(cagr3) else "N/A"
+    c5_txt = f"{float(cagr5):.0f}%" if pd.notna(cagr5) else "N/A"
+    cagr_col = (
+        "#7EC4A6"
+        if (best_cagr is not None and best_cagr >= 15.0)
+        else ("#D4B270" if (best_cagr is not None and best_cagr >= 5.0) else ("#E09B9B" if best_cagr is not None else "#9FB0C7"))
+    )
+    c_cagr = (
+        f"<div><div class='fh-g-title'>Long-Term Profit CAGR</div>"
+        f"<div class='fh-g-val' style='color:{cagr_col};font-weight:600;'>"
+        f"3Y: {html.escape(c3_txt)} &nbsp;·&nbsp; 5Y: {html.escape(c5_txt)}</div></div>"
+    )
+
+    # Row 3: Why score/10 pills
+    pill_specs = [
+        ("ROCE", scored["pts_roce"], 2.0),
+        ("D/E", scored["pts_de"], 2.0),
+        ("Profit CAGR", scored["pts_growth"], 2.0),
+        ("Momentum", scored["pts_momentum"], 2.5),
+        ("Valuation", scored["pts_valuation"], 1.5),
+    ]
+    why_pills = []
+    for name, earned, max_pts in pill_specs:
+        ratio = earned / max_pts if max_pts > 0 else 0.0
+        cls = "dd-pill-bull" if ratio >= 0.75 else ("dd-pill-warn" if earned > 0 else "dd-pill-bear")
+        why_pills.append(f"<span class='dd-pill {cls}'>{html.escape(name)} {earned:.1f}/{max_pts:.1f}</span>")
+
+    panel_html = f"""
+    <div class="fh-panel">
+      <div class="fh-metrics-grid">
+        <div class="fh-mcard">
+          <div class="dd-card-label">Intrinsic Value</div>
+          <div class="dd-card-val">{html.escape(iv_val_str)}</div>
+          <div class="dd-card-sub" style="color:{iv_col};">{html.escape(iv_sub)}</div>
+        </div>
+        <div class="fh-mcard">
+          <div class="dd-card-label">Valuation</div>
+          <div class="dd-card-val">{html.escape(pe_str)}</div>
+          <div class="dd-card-sub">{html.escape(mcap_str)}</div>
+        </div>
+        <div class="fh-mcard">
+          <div class="dd-card-label">Capital Returns</div>
+          <div class="dd-card-val">{html.escape(roce_str)}</div>
+          <div class="dd-card-sub">{html.escape(roe_str)}</div>
+        </div>
+        <div class="fh-mcard">
+          <div class="dd-card-label">Balance Sheet</div>
+          <div class="dd-card-val">{html.escape(de_str)}</div>
+          <div class="dd-card-sub" style="color:{de_col};">{html.escape(de_sub)}</div>
+        </div>
+      </div>
+      <div class="fh-growth-grid">
+        {c_qoq_sales}
+        {c_yoy_sales}
+        {c_qoq_np}
+        {c_yoy_np}
+        {c_fy_np}
+        {c_cagr}
+      </div>
+      <div class="fh-why-row">
+        <strong>Why {score:.1f} / 10:</strong>
+        {''.join(why_pills)}
+      </div>
+    </div>
+    """
+    st.markdown(panel_html, unsafe_allow_html=True)
+
+
 def render_weekly_chart(
     isin: str,
     symbol: str,
@@ -921,51 +1202,15 @@ def render_weekly_chart(
     else:
         st.caption("No active trigger signals detected on this weekly bar.")
 
-    # Row 4: Key Fundamentals Snapshot Inline + Sync / Scorecard Controls
-    scope_key = "modal" if in_dialog else "page"
-    is_uncached = (fund_row is None) or (fund_rating == "Unrated")
-    if is_uncached:
-        f_snap_col, f_sync_col = st.columns([3.7, 1.8], vertical_alignment="center")
-        f_snap_col.caption("**Fundamentals Snapshot:** Not yet cached from Screener.in.")
-        if f_sync_col.button(
-            f"Sync Fundamentals ({symbol})",
-            type="primary",
-            use_container_width=True,
-            key=f"sync_fund_{scope_key}_{symbol}_{last_wk}",
-        ):
-            _sync_single_symbol_fundamentals(symbol)
-    else:
-        roce_txt = f"{float(fund_row['roce_pct']):.1f}%" if pd.notna(fund_row.get("roce_pct")) else "N/A"
-        pe_txt = f"{float(fund_row['stock_pe']):.1f}" if pd.notna(fund_row.get("stock_pe")) else "N/A"
-        de_txt = f"{float(fund_row['debt_to_equity']):.2f}" if pd.notna(fund_row.get("debt_to_equity")) else "N/A"
-        mcap_txt = _fmt_cr(fund_row.get("mcap_cr"))
-        if not in_dialog:
-            f_snap_col, f_resync_col, f_btn_col = st.columns([3.5, 0.85, 1.25], vertical_alignment="center")
-            f_snap_col.caption(
-                f"**Fundamentals Snapshot:** Rating **{fund_rating}** ({fund_score_txt})  |  "
-                f"ROCE **{roce_txt}**  |  P/E **{pe_txt}**  |  D/E **{de_txt}**  |  MCap **{mcap_txt}**"
-            )
-            if f_resync_col.button(
-                "Re-sync",
-                use_container_width=True,
-                key=f"resync_fund_{scope_key}_{symbol}_{last_wk}",
-            ):
-                _sync_single_symbol_fundamentals(symbol)
-            if f_btn_col.button("View Full Scorecard", use_container_width=True, key=f"sc_btn_{symbol}_{last_wk}"):
-                show_fundamental_modal(symbol)
-        else:
-            f_snap_col, f_resync_col, f_btn_col = st.columns([3.6, 0.85, 1.15], vertical_alignment="center")
-            f_snap_col.caption(
-                f"**Fundamentals Snapshot:** Rating **{fund_rating}** ({fund_score_txt})  |  "
-                f"ROCE **{roce_txt}**  |  P/E **{pe_txt}**  |  D/E **{de_txt}**  |  MCap **{mcap_txt}**"
-            )
-            if f_resync_col.button(
-                "Re-sync",
-                use_container_width=True,
-                key=f"resync_fund_{scope_key}_{symbol}_{last_wk}",
-            ):
-                _sync_single_symbol_fundamentals(symbol)
-            f_btn_col.caption("Expand scorecard below ↓")
+    # Row 4: Full-Width Fundamental Health Panel
+    _render_fundamental_health_panel(
+        symbol=symbol,
+        close_px=close_px,
+        fund_row=fund_row,
+        fund_rating=fund_rating,
+        last_wk=last_wk,
+        in_dialog=in_dialog,
+    )
 
     # Row 5: Weekly Structure Chart
     plot_df = struct_view.tail(120).copy()

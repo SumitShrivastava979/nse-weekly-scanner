@@ -252,6 +252,11 @@ def fetch_screener_symbol(symbol: str, session: requests.Session | None = None) 
         else roce
     )
     roe = ratios.get("ROE")
+    if roe is None:
+        roe = ratios.get("ROE %")
+    if roe is None:
+        _, roe_vals = _parse_table_row(soup, "ratios", "ROE")
+        roe = next((v for v in reversed(roe_vals) if v is not None), None)
     mcap_cr = ratios.get("Market Cap")
 
     cagr_map = _parse_ranges_table(soup, "Compounded Profit Growth")
@@ -279,7 +284,7 @@ def fetch_screener_symbol(symbol: str, session: requests.Session | None = None) 
             max_pbv = min(max(roce_eff / 8.0, 1.0), 10.0)
             intrinsic_val = round(math.sqrt(ttm_eps * max_pe * book_val * max_pbv), 2)
 
-    # 1. Annual Net Profit (FY vs Prev FY)
+    # 1. Annual Net Profit & Sales (FY vs Prev FY)
     pl_headers, pl_vals = _parse_table_row(soup, "profit-loss", "Net Profit")
     ann_pairs = [(h, v) for h, v in zip(pl_headers, pl_vals) if v is not None and h.upper() != "TTM"]
     ttm_pair = [(h, v) for h, v in zip(pl_headers, pl_vals) if v is not None and h.upper() == "TTM"]
@@ -293,13 +298,36 @@ def fetch_screener_symbol(symbol: str, session: requests.Session | None = None) 
         curr_fy_label, curr_fy_np = ann_pairs[-1]
         prev_fy_label, prev_fy_np = ann_pairs[-2]
 
-    # 2 & 3. Quarterly Net Profit (YoY same quarter + QoQ previous quarter)
+    pls_headers, pls_vals = _parse_table_row(soup, "profit-loss", "Sales")
+    if not any(v is not None for v in pls_vals):
+        pls_headers, pls_vals = _parse_table_row(soup, "profit-loss", "Revenue")
+    pls_map = {h: v for h, v in zip(pls_headers, pls_vals) if v is not None}
+    curr_fy_sales = pls_map.get(curr_fy_label) if curr_fy_label else None
+    prev_fy_sales = pls_map.get(prev_fy_label) if prev_fy_label else None
+    if curr_fy_sales is None and prev_fy_sales is None:
+        ann_s = [(h, v) for h, v in zip(pls_headers, pls_vals) if v is not None and h.upper() != "TTM"]
+        ttm_s = [(h, v) for h, v in zip(pls_headers, pls_vals) if v is not None and h.upper() == "TTM"]
+        if ttm_s and ann_s:
+            curr_fy_sales, prev_fy_sales = ttm_s[-1][1], ann_s[-1][1]
+        elif len(ann_s) >= 2:
+            curr_fy_sales, prev_fy_sales = ann_s[-1][1], ann_s[-2][1]
+
+    # 2 & 3. Quarterly Net Profit & Sales (YoY same quarter + QoQ previous quarter)
     q_headers, q_vals = _parse_table_row(soup, "quarters", "Net Profit")
     q_pairs = [(h, v) for h, v in zip(q_headers, q_vals) if v is not None and h.upper() != "TTM"]
 
     latest_q_label, latest_q_np = q_pairs[-1] if len(q_pairs) >= 1 else ("", None)
     prev_q_label, prev_q_np = q_pairs[-2] if len(q_pairs) >= 2 else ("", None)
     yoy_q_label, yoy_q_np = q_pairs[-5] if len(q_pairs) >= 5 else ("", None)
+
+    qs_headers, qs_vals = _parse_table_row(soup, "quarters", "Sales")
+    if not any(v is not None for v in qs_vals):
+        qs_headers, qs_vals = _parse_table_row(soup, "quarters", "Revenue")
+    qs_pairs = [(h, v) for h, v in zip(qs_headers, qs_vals) if v is not None and h.upper() != "TTM"]
+    qs_map = {h: v for h, v in qs_pairs}
+    latest_q_sales = qs_map.get(latest_q_label) if latest_q_label else (qs_pairs[-1][1] if len(qs_pairs) >= 1 else None)
+    prev_q_sales = qs_map.get(prev_q_label) if prev_q_label else (qs_pairs[-2][1] if len(qs_pairs) >= 2 else None)
+    yoy_q_sales = qs_map.get(yoy_q_label) if yoy_q_label else (qs_pairs[-5][1] if len(qs_pairs) >= 5 else None)
 
     # 4. Debt-to-Equity from Balance Sheet
     _, eq_vals = _parse_table_row(soup, "balance-sheet", "Equity Capital")
@@ -343,6 +371,8 @@ def fetch_screener_symbol(symbol: str, session: requests.Session | None = None) 
         "curr_fy_np": curr_fy_np,
         "prev_fy_label": prev_fy_label,
         "prev_fy_np": prev_fy_np,
+        "curr_fy_sales": curr_fy_sales,
+        "prev_fy_sales": prev_fy_sales,
         "yoy_q_higher": yoy_q_higher,
         "latest_q_label": latest_q_label,
         "latest_q_np": latest_q_np,
@@ -351,6 +381,9 @@ def fetch_screener_symbol(symbol: str, session: requests.Session | None = None) 
         "qoq_q_higher": qoq_q_higher,
         "prev_q_label": prev_q_label,
         "prev_q_np": prev_q_np,
+        "latest_q_sales": latest_q_sales,
+        "prev_q_sales": prev_q_sales,
+        "yoy_q_sales": yoy_q_sales,
         "debt_to_equity": debt_to_equity,
         "cur_price": cur_price,
         "intrinsic_value": intrinsic_val,
