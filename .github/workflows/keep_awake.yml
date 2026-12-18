@@ -17,24 +17,48 @@ jobs:
           import re
           from playwright.sync_api import sync_playwright
 
+          urls = [
+              'https://nseweeklyscanner.streamlit.app/',
+              'https://nse-weekly-scanner-zpwkwpyk2veppcfrndg33w.streamlit.app/',
+          ]
+
           with sync_playwright() as p:
               browser = p.chromium.launch()
-              page = browser.new_page()
-              page.goto('https://nseweeklyscanner.streamlit.app/', wait_until='networkidle', timeout=60000)
-              page.wait_for_timeout(10000)
-              print("Title:", page.title())
-              print("URL:", page.url)
+              context = browser.new_context(
+                  user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                  viewport={'width': 1280, 'height': 800},
+              )
+              page = context.new_page()
 
-              btn = page.get_by_role("button", name=re.compile(r"get this app back up", re.I))
-              print("Wake button count:", btn.count())
-              if btn.count() > 0:
-                  btn.first.click()
-                  print("Clicked wake button, waiting 30s...")
-                  page.wait_for_timeout(30000)
-              else:
-                  print("App appears awake (or no wake button rendered). Holding open 15s...")
-                  page.wait_for_timeout(15000)
+              for url in urls:
+                  print(f"Trying: {url}")
+                  page.goto(url, wait_until='domcontentloaded', timeout=60000)
+                  page.wait_for_timeout(12000)
+                  title = page.title()
+                  print("Title:", title)
+                  print("URL:", page.url)
 
-              print("Final Title:", page.title())
+                  if "not found" in title.lower():
+                      print("Got 'Not found', trying next URL...")
+                      continue
+
+                  clicked = False
+                  for frame in page.frames:
+                      btn = frame.get_by_role("button", name=re.compile(r"get this app back up", re.I))
+                      if btn.count() > 0:
+                          btn.first.click()
+                          print("Clicked wake button, waiting 30s...")
+                          page.wait_for_timeout(30000)
+                          clicked = True
+                          break
+
+                  if not clicked:
+                      print("No wake button found (app appears awake). Holding open 15s...")
+                      page.wait_for_timeout(15000)
+
+                  print("Final Title:", page.title())
+                  print("Final URL:", page.url)
+                  break
+
               browser.close()
           EOF
