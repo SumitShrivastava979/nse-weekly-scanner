@@ -129,18 +129,21 @@ def _get_secret(key: str) -> str:
         return ""
 
 
-def init_cloud_dashboard() -> None:
+def _require_admin_auth(context_label: str = "this section") -> bool:
     expected_pw = _get_secret("DASHBOARD_PASSWORD")
-    if expected_pw and not st.session_state.get("authenticated"):
-        st.title("NSE Weekly Structure & Zone Engine")
-        pw = st.text_input("Enter Dashboard Password", type="password")
-        if pw == expected_pw:
-            st.session_state["authenticated"] = True
-            st.rerun()
-        elif pw:
-            st.error("Incorrect password.")
-        st.stop()
+    if not expected_pw or st.session_state.get("authenticated"):
+        return True
+    st.info(f"Public dashboard mode is read-only. Enter the dashboard password to access {context_label}.")
+    pw = st.text_input("Enter Dashboard Password", type="password", key=f"admin_pw_{context_label}")
+    if pw == expected_pw:
+        st.session_state["authenticated"] = True
+        st.rerun()
+    elif pw:
+        st.error("Incorrect password.")
+    return False
 
+
+def init_cloud_dashboard() -> None:
     gh_token = _get_secret("GITHUB_TOKEN")
     if not gh_token:
         return
@@ -386,6 +389,16 @@ def _attach_fundamentals(df: pd.DataFrame, fund_df: pd.DataFrame) -> pd.DataFram
     rating_map = fund_df.set_index("symbol")["fund_rating"].to_dict()
     out["fund_rating"] = out["symbol"].map(rating_map).fillna("—")
     return out
+
+
+def _build_combined_csv_df(prio: pd.DataFrame, watch: pd.DataFrame) -> pd.DataFrame:
+    """Combine Primary and Secondary setup tables with a leading List_Type column."""
+    prio_df = prio.copy()
+    prio_df.insert(0, "List_Type", "Primary")
+    watch_df = watch.copy()
+    watch_df.insert(0, "List_Type", "Secondary")
+    parts = [part for part in (prio_df, watch_df) if not part.empty]
+    return pd.concat(parts, ignore_index=True) if parts else prio_df.iloc[0:0]
 
 
 def _score_color(score: float) -> str:
@@ -649,6 +662,23 @@ def main() -> None:
         )
         cached_syms = set(fund_df["symbol"].astype(str)) if not fund_df.empty else set()
 
+        combined_dl = _build_combined_csv_df(prio, watch)
+        dl_info, dl_btn = st.columns([4.0, 1.5])
+        dl_info.caption(
+            f"Export combined setups: **{len(prio)}** Primary + **{len(watch)}** Secondary "
+            f"(**{len(combined_dl)}** total rows)"
+        )
+        dl_btn.download_button(
+            "Download Combined CSV",
+            data=combined_dl.to_csv(index=False).encode("utf-8"),
+            file_name="nse_scanner_combined.csv",
+            mime="text/csv",
+            on_click="ignore",
+            disabled=combined_dl.empty,
+            use_container_width=True,
+            key=f"dl_combined_{cur_wk}",
+        )
+
         p_hdr, p_pick, p_chart, p_modal, p_sync = st.columns([2.3, 1.5, 0.9, 1.0, 1.1])
         p_hdr.subheader(f"Primary Setups ({len(prio)})")
         if not prio.empty:
@@ -725,6 +755,8 @@ def main() -> None:
             st.dataframe(pd.DataFrame([vars(e) for e in events[-15:]]), use_container_width=True, hide_index=True)
 
     elif page == "3. Watchlist & Position Manager":
+        if not _require_admin_auth("Watchlist & Position Manager"):
+            return
         con = duckdb.connect(str(DB_FILE))
         init_duckdb(con)
         raw_hold = con.execute("SELECT * FROM watchlist_holdings ORDER BY symbol").fetchdf()
