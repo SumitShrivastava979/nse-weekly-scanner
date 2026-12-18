@@ -13,6 +13,7 @@ import yaml
 from src.core.structure_engine import build_market_structure, build_obstacle_ladder
 from src.core.zone_registry import build_zone_history
 from src.data.screener_fundamentals import refresh_fundamentals_cache
+from src.portfolio import evaluate_portfolio_holdings, load_portfolio
 from src.scanner.event_engine import detect_events
 from src.scanner.position_manager import HoldingProfile, evaluate_position_and_brief
 
@@ -453,6 +454,23 @@ def run_full_scan() -> pd.DataFrame:
     )
     if not briefs_df.empty:
         con.execute("CREATE OR REPLACE TABLE latest_briefs AS SELECT * FROM briefs_df")
+
+    try:
+        portfolio_df = load_portfolio()
+        portfolio_alerts_df = evaluate_portfolio_holdings(
+            portfolio_df,
+            params,
+            scan_df=scan_df,
+            universe_file=UNIVERSE_FILE,
+            daily_dir=DAILY_DIR,
+        )
+        con.execute("CREATE OR REPLACE TABLE portfolio_alerts AS SELECT * FROM portfolio_alerts_df")
+        if not portfolio_alerts_df.empty:
+            crit_cnt = int(portfolio_alerts_df["is_critical"].sum())
+            print(f"Portfolio monitor evaluated {len(portfolio_alerts_df)} held symbols ({crit_cnt} actionable/critical).")
+    except Exception as exc:
+        print(f"Portfolio monitoring skipped: {exc}")
+
     con.close()
 
     trad_prio = scan_df[(scan_df["is_tradable"]) & (scan_df["priority_score"] >= 76.0)]

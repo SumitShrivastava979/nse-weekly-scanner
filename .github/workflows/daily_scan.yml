@@ -37,8 +37,11 @@ jobs:
         run: |
           gh release download state-v1 -p "scanner_state.zip"
           python -c "import zipfile, pathlib; z=zipfile.ZipFile('scanner_state.zip'); [ (lambda name: (pathlib.Path(name).parent.mkdir(parents=True, exist_ok=True), pathlib.Path(name).write_bytes(z.read(i))))(('data/' + i.filename.replace('\\\\', '/').lstrip('/')) if not i.filename.replace('\\\\', '/').lstrip('/').startswith('data/') else i.filename.replace('\\\\', '/').lstrip('/')) for i in z.infolist() if not i.filename.replace('\\\\', '/').endswith('/') ]; print('Extracted files:', len(list(pathlib.Path('data').rglob('*'))))"
+          gh release download state-v1 -p "portfolio_holdings.json" --dir data --clobber || true
 
       - name: Run EOD Updater & Full Scan
+        env:
+          ENABLE_DAILY_PORTFOLIO_SCAN: ${{ vars.ENABLE_DAILY_PORTFOLIO_SCAN || 'false' }}
         run: python -u -m src.data.daily_updater
 
       - name: Send Deduplicated Gmail & Telegram Digest
@@ -49,6 +52,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           FORCE_RESEND: ${{ inputs.force_resend }}
+          ENABLE_PORTFOLIO_ALERTS: ${{ vars.ENABLE_PORTFOLIO_ALERTS || 'true' }}
         run: python -u -m src.notify.email_digest
 
       - name: Upload updated state back to Release

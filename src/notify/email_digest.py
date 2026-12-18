@@ -12,9 +12,11 @@ from pathlib import Path
 
 import duckdb
 import pandas as pd
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 DB_FILE = ROOT / "data" / "scanner_state.duckdb"
+CONFIG_FILE = ROOT / "config" / "strategy_params.yaml"
 
 ACTIONABLE_BRIEF_TYPES = {
     "SL_BREACHED_EXIT",
@@ -70,6 +72,21 @@ def _send_telegram(text: str) -> None:
             break
 
 
+def _is_portfolio_alerts_enabled() -> bool:
+    env_val = os.getenv("ENABLE_PORTFOLIO_ALERTS", "").strip().lower()
+    if env_val:
+        return env_val in {"1", "true", "yes", "on"}
+    if CONFIG_FILE.exists():
+        try:
+            cfg = yaml.safe_load(CONFIG_FILE.read_text(encoding="utf-8")) or {}
+            pm_cfg = cfg.get("portfolio_monitoring", {})
+            if isinstance(pm_cfg, dict) and "enable_portfolio_alerts" in pm_cfg:
+                return bool(pm_cfg["enable_portfolio_alerts"])
+        except Exception:
+            pass
+    return True
+
+
 def send_deduplicated_digest(dry_run: bool = False) -> None:
     force_resend = os.getenv("FORCE_RESEND", "").strip().lower() in {"1", "true", "yes"}
     con = duckdb.connect(str(DB_FILE))
@@ -83,6 +100,11 @@ def send_deduplicated_digest(dry_run: bool = False) -> None:
 
     tables = set(con.execute("SHOW TABLES").fetchdf()["name"])
     briefs_df = con.execute("SELECT * FROM latest_briefs").fetchdf() if "latest_briefs" in tables else pd.DataFrame()
+    portfolio_df = (
+        con.execute("SELECT * FROM portfolio_alerts").fetchdf()
+        if (_is_portfolio_alerts_enabled() and "portfolio_alerts" in tables)
+        else pd.DataFrame()
+    )
     sent_keys = set(con.execute("SELECT alert_key FROM sent_alerts").fetchdf()["alert_key"].tolist())
 
     new_rows = []
@@ -102,16 +124,46 @@ def send_deduplicated_digest(dry_run: bool = False) -> None:
             if force_resend or bkey not in sent_keys:
                 new_brief_rows.append((bkey, br))
 
-    if not new_rows and not new_brief_rows:
-        print("No new unsent Priority alerts (>=73) or Holdings/Re-Entry triggers today.")
+    new_portfolio_rows = []
+    if not portfolio_df.empty and "is_critical" in portfolio_df.columns:
+        cand_port = portfolio_df[portfolio_df["is_critical"].fillna(False).astype(bool)]
+        for _, pr in cand_port.iterrows():
+            p_dt = pr.get("as_of_date", latest_dt)
+            pkey = f"PORTFOLIO|{pr['symbol']}|{p_dt}|{pr.get('alert_type', 'ALERT')}"
+            if force_resend or pkey not in sent_keys:
+                new_portfolio_rows.append((pkey, pr))
+
+    if not new_rows and not new_brief_rows and not new_portfolio_rows:
+        print("No new unsent Priority alerts (>=73), Holdings/Re-Entry triggers, or Portfolio alerts today.")
         con.close()
         return
 
     actionable_briefs = pd.DataFrame([br for _, br in new_brief_rows]) if new_brief_rows else pd.DataFrame()
-    subject = f"[NSE Scanner] {len(new_rows)} Primary Setups | {len(actionable_briefs)} Position Alerts ({latest_dt})"
+    actionable_portfolio = pd.DataFrame([pr for _, pr in new_portfolio_rows]) if new_portfolio_rows else pd.DataFrame()
+    subject = (
+        f"[NSE Scanner] {len(new_rows)} Primary Setups | "
+        f"{len(actionable_briefs) + len(actionable_portfolio)} Portfolio/Position Alerts ({latest_dt})"
+    )
 
     html_parts = [f"<h3>NSE Weekly Structure & Position Engine ({latest_dt})</h3>"]
     tg_lines = [f"<b>NSE Scanner ({html.escape(str(latest_dt))})</b>"]
+
+    if not actionable_portfolio.empty:
+        html_parts.append("<h4>Portfolio Critical Updates</h4>")
+        p_cols = [
+            c
+            for c in ["symbol", "severity", "alert_type", "close", "weekly_regime", "suggested_sl", "target_1", "corporate_actions", "summary"]
+            if c in actionable_portfolio.columns
+        ]
+        html_parts.append(actionable_portfolio[p_cols].to_html(index=False))
+        tg_lines.append("\n<b>Portfolio Critical Updates:</b>")
+        for _, pr in actionable_portfolio.iterrows():
+            sym = html.escape(str(pr["symbol"]))
+            sev = html.escape(str(pr.get("severity", "INFO")))
+            atype = html.escape(str(pr.get("alert_type", "")))
+            cls = html.escape(str(pr.get("close", "-")))
+            summ = html.escape(str(pr.get("summary", "")))
+            tg_lines.append(f"• <b>[{sev}] {sym}</b> ({atype} @ {cls}): {summ}")
 
     if not actionable_briefs.empty:
         html_parts.append("<h4>Active Holdings & Exited Re-Entry Alerts</h4>")
@@ -175,8 +227,13 @@ def send_deduplicated_digest(dry_run: bool = False) -> None:
             "INSERT OR IGNORE INTO sent_alerts (alert_key, symbol, bucket) VALUES (?, ?, ?)",
             [bkey, str(br["symbol"]), "POSITION_BRIEF"],
         )
+    for pkey, pr in new_portfolio_rows:
+        con.execute(
+            "INSERT OR IGNORE INTO sent_alerts (alert_key, symbol, bucket) VALUES (?, ?, ?)",
+            [pkey, str(pr["symbol"]), "PORTFOLIO_ALERT"],
+        )
     con.close()
-    print(f"Sent Gmail & Telegram digest to {recipient} ({len(new_rows)} setups, {len(new_brief_rows)} briefs; force_resend={force_resend}).")
+    print(f"Sent Gmail & Telegram digest to {recipient} ({len(new_rows)} setups, {len(new_brief_rows)} briefs, {len(new_portfolio_rows)} portfolio alerts; force_resend={force_resend}).")
 
 
 if __name__ == "__main__":

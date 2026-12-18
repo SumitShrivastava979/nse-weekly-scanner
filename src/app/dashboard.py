@@ -23,6 +23,19 @@ from src.core.structure_engine import build_market_structure
 from src.core.zone_registry import build_zone_history
 from src.data.screener_fundamentals import CACHE_FILE as FUND_CACHE_FILE
 from src.data.screener_fundamentals import refresh_fundamentals_cache
+from src.portfolio import (
+    DEFAULT_BROKERS,
+    PORTFOLIO_COLUMNS,
+    PORTFOLIO_FILE,
+    apply_portfolio_import,
+    download_portfolio_from_release,
+    evaluate_portfolio_holdings,
+    load_portfolio,
+    normalize_nse_symbol,
+    parse_broker_csv,
+    save_portfolio,
+    upload_portfolio_to_release,
+)
 from src.scanner.daily_scan import init_duckdb
 from src.scanner.event_engine import detect_events
 from src.scanner.position_manager import HoldingProfile, evaluate_position_and_brief
@@ -184,10 +197,13 @@ def init_cloud_dashboard() -> None:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(z.read(info))
         zip_path.unlink(missing_ok=True)
+        download_portfolio_from_release(gh_token, PORTFOLIO_FILE)
 
     if not DB_FILE.exists():
         with st.spinner("Syncing latest NSE EOD state from GitHub Release..."):
             fetch_release_state()
+    elif not PORTFOLIO_FILE.exists():
+        download_portfolio_from_release(gh_token, PORTFOLIO_FILE)
 
     if st.sidebar.button("Refresh Cloud EOD Data"):
         with st.spinner("Downloading latest scanner_state.zip..."):
@@ -224,6 +240,17 @@ def load_phase_c_history() -> pd.DataFrame:
         return pd.DataFrame()
     df = pd.read_parquet(EVENTS_FILE)
     return df[df["direction"] == "BULLISH"].copy()
+
+
+@st.cache_data(ttl=300)
+def load_portfolio_alerts_df() -> pd.DataFrame:
+    if not DB_FILE.exists():
+        return pd.DataFrame()
+    con = duckdb.connect(str(DB_FILE), read_only=True)
+    tables = set(con.execute("SHOW TABLES").fetchdf()["name"])
+    df = con.execute("SELECT * FROM portfolio_alerts").fetchdf() if "portfolio_alerts" in tables else pd.DataFrame()
+    con.close()
+    return df
 
 
 def _jump_to_stock(symbol: str) -> None:
@@ -548,6 +575,196 @@ def _evaluate_holdings_live(holdings_df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _render_portfolio_critical_updates(alerts_df: pd.DataFrame) -> None:
+    if not st.session_state.get("authenticated"):
+        return
+    has_crit = not alerts_df.empty and "is_critical" in alerts_df.columns
+    crit = alerts_df[alerts_df["is_critical"].fillna(False).astype(bool)].copy() if has_crit else pd.DataFrame()
+
+    if not crit.empty:
+        with st.expander(f"Portfolio Critical Updates ({len(crit)} actionable)", expanded=True):
+            disp_cols = [
+                c
+                for c in [
+                    "symbol",
+                    "severity",
+                    "alert_type",
+                    "close",
+                    "weekly_regime",
+                    "suggested_sl",
+                    "target_1",
+                    "corporate_actions",
+                    "summary",
+                ]
+                if c in crit.columns
+            ]
+            st.dataframe(crit[disp_cols], use_container_width=True, hide_index=True)
+    elif not alerts_df.empty:
+        st.success(
+            f"Portfolio Critical Updates: All {len(alerts_df)} held symbols are structurally intact (0 critical alerts)."
+        )
+
+
+def _save_and_sync_portfolio(df: pd.DataFrame, gh_token: str, prefix: str) -> None:
+    save_portfolio(df)
+    ok, sync_msg = upload_portfolio_to_release(gh_token, PORTFOLIO_FILE)
+    st.session_state["portfolio_flash"] = (
+        "success" if ok else "error",
+        f"{prefix} {sync_msg}" if ok else f"{prefix} Local copy saved, but Release sync failed: {sync_msg}",
+    )
+
+
+def _render_my_portfolio_page(scan_df: pd.DataFrame, alerts_df: pd.DataFrame) -> None:
+    if not _require_admin_auth("My Portfolio"):
+        return
+
+    st.subheader("My Portfolio — Multi-Broker Holdings & Release Sync")
+    if flash := st.session_state.pop("portfolio_flash", None):
+        kind, msg = flash
+        if kind == "success":
+            st.success(msg)
+        elif kind == "error":
+            st.error(msg)
+        else:
+            st.warning(msg)
+
+    portfolio_df = load_portfolio()
+    gh_token = _get_secret("GITHUB_TOKEN").strip()
+    if not gh_token:
+        st.error(
+            "GITHUB_TOKEN is missing from Streamlit secrets. Saving changes will only persist locally in this session and will NOT sync to GitHub Release state-v1."
+        )
+
+    latest_px = (
+        scan_df.drop_duplicates(subset=["symbol"]).set_index("symbol")["close"].to_dict()
+        if not scan_df.empty
+        else {}
+    )
+
+    if not portfolio_df.empty:
+        view_df = portfolio_df.copy()
+        view_df["ltp"] = view_df["symbol"].map(latest_px)
+        invested = float((view_df["qty"] * view_df["avg_price"]).sum())
+        priced = view_df[view_df["ltp"].notna()]
+        cur_val = float((priced["qty"] * priced["ltp"]).sum())
+        cost_priced = float((priced["qty"] * priced["avg_price"]).sum())
+        pnl = cur_val - cost_priced
+        pnl_pct = (pnl / cost_priced * 100.0) if cost_priced > 0 else 0.0
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Brokers / Portfolios", int(view_df["broker"].nunique()))
+        m2.metric("Unique Symbols", int(view_df["symbol"].nunique()))
+        m3.metric("Total Invested", f"₹{invested:,.0f}")
+        m4.metric("Unrealized P&L (Priced)", f"₹{pnl:,.0f}", f"{pnl_pct:+.1f}%")
+
+    with st.expander("Import Holdings from Broker CSV (Zerodha Kite / Console / Shoonya)", expanded=portfolio_df.empty):
+        existing_brokers = sorted(portfolio_df["broker"].dropna().unique().tolist()) if not portfolio_df.empty else []
+        broker_choices = list(dict.fromkeys(DEFAULT_BROKERS + existing_brokers)) + ["Custom..."]
+        b_col1, b_col2 = st.columns([1.4, 2.0])
+        picked_broker = b_col1.selectbox("Portfolio / Broker", broker_choices, key="port_broker_pick")
+        if picked_broker == "Custom...":
+            target_broker = b_col1.text_input("Custom Broker / Portfolio Name", value="MyBroker", key="port_broker_custom").strip() or "Custom"
+        else:
+            target_broker = picked_broker
+
+        import_mode_lbl = b_col2.radio(
+            "Import Mode",
+            [
+                "Replace snapshot for selected broker only",
+                "Merge / Append",
+            ],
+            horizontal=True,
+            key="port_import_mode",
+        )
+        import_mode = "replace_broker" if import_mode_lbl.startswith("Replace") else "merge_append"
+
+        uploaded = st.file_uploader("Upload Holdings CSV", type=["csv"], key="port_csv_uploader")
+        if uploaded is not None:
+            try:
+                parsed_df, col_map = parse_broker_csv(uploaded.getvalue(), broker=target_broker)
+                st.caption(
+                    f"Mapped columns — Symbol: `{col_map['symbol']}`, Qty: `{col_map['qty']}`, "
+                    f"Avg Price: `{col_map['avg_price']}`, Notes: `{col_map['notes']}`"
+                )
+                st.dataframe(parsed_df[["broker", "symbol", "qty", "avg_price", "notes"]], use_container_width=True, hide_index=True)
+                if st.button("Import & Save to Release", type="primary", key="port_import_commit"):
+                    updated = apply_portfolio_import(portfolio_df, parsed_df, broker=target_broker, mode=import_mode)
+                    _save_and_sync_portfolio(
+                        updated,
+                        gh_token,
+                        f"Imported {len(parsed_df)} holdings into '{target_broker}'.",
+                    )
+                    st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+
+    st.markdown("#### Holdings Editor (Add / Edit / Delete)")
+    editor_base = portfolio_df if not portfolio_df.empty else pd.DataFrame(columns=PORTFOLIO_COLUMNS)
+    edited_df = st.data_editor(
+        editor_base,
+        use_container_width=True,
+        hide_index=True,
+        num_rows="dynamic",
+        column_config={
+            "broker": st.column_config.TextColumn("Broker / Portfolio", default="Zerodha"),
+            "symbol": st.column_config.TextColumn("NSE Symbol"),
+            "qty": st.column_config.NumberColumn("Qty", min_value=0.0, step=1.0, format="%.2f"),
+            "avg_price": st.column_config.NumberColumn("Avg Price (₹)", min_value=0.0, step=0.5, format="₹%.2f"),
+            "notes": st.column_config.TextColumn("Notes"),
+            "updated_at": st.column_config.TextColumn("Updated At", disabled=True),
+        },
+        key="my_portfolio_editor",
+    )
+
+    s1, s2, _ = st.columns([1.6, 1.4, 2.0])
+    if s1.button("Save Holdings & Sync to Release", type="primary", use_container_width=True, key="port_save_btn"):
+        if "symbol" in edited_df.columns:
+            edited_df = edited_df.copy()
+            edited_df["symbol"] = edited_df["symbol"].map(normalize_nse_symbol)
+        _save_and_sync_portfolio(edited_df, gh_token, "Saved portfolio holdings.")
+        st.rerun()
+
+    if s2.button("Reload from Release", use_container_width=True, key="port_reload_btn"):
+        if not gh_token:
+            st.session_state["portfolio_flash"] = (
+                "error",
+                "GITHUB_TOKEN is missing; cannot reload portfolio_holdings.json from GitHub Release state-v1.",
+            )
+        else:
+            pulled = download_portfolio_from_release(gh_token, PORTFOLIO_FILE)
+            st.session_state["portfolio_flash"] = (
+                "success" if pulled else "warning",
+                "Reloaded portfolio_holdings.json from Release." if pulled else "No remote portfolio_holdings.json found on Release.",
+            )
+        st.rerun()
+
+    st.divider()
+    st.markdown("#### Structure & Corporate Action Monitor")
+    c_chk, c_btn = st.columns([2.2, 1.4])
+    inc_daily = c_chk.checkbox("Include Daily Chart Structure in Live Check", value=False, key="port_live_daily")
+    if c_btn.button("Run Live Portfolio Health Check", use_container_width=True, key="port_live_eval_btn"):
+        if portfolio_df.empty:
+            st.info("Add holdings above before running a health check.")
+        else:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                params = yaml.safe_load(f)
+            with st.spinner("Evaluating weekly structure and yfinance corporate actions..."):
+                live_alerts = evaluate_portfolio_holdings(
+                    portfolio_df,
+                    params,
+                    scan_df=scan_df,
+                    include_daily=inc_daily,
+                    include_corp_actions=True,
+                )
+            st.session_state["live_portfolio_alerts"] = live_alerts
+
+    display_alerts = st.session_state.get("live_portfolio_alerts", alerts_df)
+    if display_alerts is not None and not display_alerts.empty:
+        st.dataframe(display_alerts, use_container_width=True, hide_index=True)
+    else:
+        st.caption("No evaluated portfolio alerts stored yet. Run a live check above or wait for the next daily EOD scan.")
+
+
 def main() -> None:
     st.title("NSE Weekly Structure, Zone-Event & Position Engine")
     pages = [
@@ -556,6 +773,7 @@ def main() -> None:
         "3. Watchlist & Position Manager",
         "4. Empirical Research Lab",
         "5. Historical Signals Log",
+        "6. My Portfolio",
     ]
     if "nav_page" not in st.session_state:
         st.session_state["nav_page"] = pages[0]
@@ -568,8 +786,10 @@ def main() -> None:
 
     scan_df, briefs_df, hist_df = load_scan_tables()
     fund_df = load_fundamentals_df()
+    portfolio_alerts_df = load_portfolio_alerts_df()
 
     if page == "1. Daily Command Center":
+        _render_portfolio_critical_updates(portfolio_alerts_df)
         only_tradable = st.sidebar.checkbox("Operationally Tradable Only (EQ, >= Rs 1 Cr)", value=True)
 
         latest_wk = str(scan_df["week_start"].iloc[0]) if not scan_df.empty else ""
@@ -979,6 +1199,9 @@ def main() -> None:
                 file_name="nse_historical_signals.csv",
                 mime="text/csv",
             )
+
+    elif page == "6. My Portfolio":
+        _render_my_portfolio_page(scan_df, portfolio_alerts_df)
 
 
 if __name__ == "__main__":

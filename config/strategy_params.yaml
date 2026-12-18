@@ -45,3 +45,7 @@ research_windows:
   confluence_base_min_weeks: 3
   close_strength_top_pct: 0.30
   close_weakness_bottom_pct: 0.30
+
+portfolio_monitoring:
+  enable_daily_portfolio_scan: false
+  enable_portfolio_alerts: true
