@@ -380,11 +380,25 @@ def load_portfolio_alerts_df() -> pd.DataFrame:
     return df
 
 
-def _jump_to_stock(symbol: str) -> None:
+_QUICK_LOOKUP_PLACEHOLDER = "— Select any NSE stock —"
+
+
+def _apply_stock_navigation(symbol: str) -> None:
     st.session_state["selected_symbol"] = symbol
     st.session_state["deep_dive_week"] = ""
-    st.session_state["nav_page"] = "2. Stock Deep-Dive & Scenario Brief"
+    st.session_state["_pending_nav_page"] = "2. Stock Deep-Dive & Scenario Brief"
+
+
+def _jump_to_stock(symbol: str) -> None:
+    _apply_stock_navigation(symbol)
     st.rerun()
+
+
+def _on_quick_lookup_change() -> None:
+    sym = str(st.session_state.get("quick_lookup_symbol") or "").strip()
+    if sym and sym != _QUICK_LOOKUP_PLACEHOLDER:
+        _apply_stock_navigation(sym)
+        st.session_state["quick_lookup_symbol"] = _QUICK_LOOKUP_PLACEHOLDER
 
 
 def _fmt_cr(val: object) -> str:
@@ -1763,6 +1777,10 @@ def main() -> None:
     if "nav_page" not in st.session_state:
         st.session_state["nav_page"] = pages[0]
 
+    if pending_page := st.session_state.pop("_pending_nav_page", None):
+        if pending_page in pages:
+            st.session_state["nav_page"] = pending_page
+
     qp_view = str(st.query_params.get("view", "")).strip()
     qp_sym = str(st.query_params.get("symbol", "")).strip().upper()
     qp_week = str(st.query_params.get("week", "")).strip()
@@ -1785,13 +1803,13 @@ def main() -> None:
 
     all_scanned_syms = sorted(scan_df["symbol"].dropna().unique().tolist()) if not scan_df.empty else []
     if all_scanned_syms:
-        ql_options = ["— Select any NSE stock —"] + all_scanned_syms
-        ql_pick = st.sidebar.selectbox("Quick Lookup (Any Scanned Stock)", ql_options, key="sidebar_quick_lookup")
-        if ql_pick == "— Select any NSE stock —":
-            st.session_state["_last_quick_lookup"] = ""
-        elif st.session_state.get("_last_quick_lookup") != ql_pick:
-            st.session_state["_last_quick_lookup"] = ql_pick
-            _jump_to_stock(ql_pick)
+        ql_options = [_QUICK_LOOKUP_PLACEHOLDER] + all_scanned_syms
+        st.sidebar.selectbox(
+            "Quick Lookup (Any Scanned Stock)",
+            ql_options,
+            key="quick_lookup_symbol",
+            on_change=_on_quick_lookup_change,
+        )
 
     if page == "1. Daily Command Center":
         _render_portfolio_critical_updates(portfolio_alerts_df)
