@@ -2,8 +2,8 @@ name: Keep Streamlit App Awake
 
 on:
   schedule:
-    - cron: '0 2,14 * * *'   # Runs twice daily (7:30 AM & 7:30 PM IST)
-  workflow_dispatch:          # Lets you click "Run workflow" manually
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
 
 jobs:
   wake-app:
@@ -13,18 +13,28 @@ jobs:
         run: |
           pip install playwright
           playwright install chromium
-          python -c "
+          python - << 'EOF'
+          import re
           from playwright.sync_api import sync_playwright
+
           with sync_playwright() as p:
               browser = p.chromium.launch()
               page = browser.new_page()
-              page.goto('https://nseweeklyscanner.streamlit.app/', timeout=60000)
-              page.wait_for_timeout(5000)
-              btn = page.locator('button:has-text(\"get this app back up\")')
+              page.goto('https://nseweeklyscanner.streamlit.app/', wait_until='networkidle', timeout=60000)
+              page.wait_for_timeout(10000)
+              print("Title:", page.title())
+              print("URL:", page.url)
+
+              btn = page.get_by_role("button", name=re.compile(r"get this app back up", re.I))
+              print("Wake button count:", btn.count())
               if btn.count() > 0:
-                  btn.click()
-                  page.wait_for_timeout(20000)
+                  btn.first.click()
+                  print("Clicked wake button, waiting 30s...")
+                  page.wait_for_timeout(30000)
               else:
-                  page.wait_for_timeout(10000)
+                  print("App appears awake (or no wake button rendered). Holding open 15s...")
+                  page.wait_for_timeout(15000)
+
+              print("Final Title:", page.title())
               browser.close()
-          "
+          EOF
