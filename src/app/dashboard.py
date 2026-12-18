@@ -8,6 +8,7 @@ import sys
 import urllib.request
 import zipfile
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -447,6 +448,124 @@ def _fund_badge_html(rating: str) -> str:
     if not cls:
         return '<span class="fund-na">—</span>'
     return f'<span class="fund-badge {cls}">{html.escape(rating)}</span>'
+
+
+_SORT_OPTIONS = [
+    "Pattern Score",
+    "Symbol (Alphabetical)",
+    "Pattern Setup",
+    "Screener Rating",
+    "Close (₹)",
+    "Head/Floor",
+    "T/O (Cr)",
+    "Deliv %",
+    "RSI (14)",
+]
+_TEXT_SORT_OPTIONS = {"Symbol (Alphabetical)", "Pattern Setup"}
+_FUND_RANK = {"Excellent": 4.0, "Good": 3.0, "Fair": 2.0, "Weak": 1.0}
+
+
+def _render_sort_controls(prefix: str, sort_col: Any, dir_col: Any) -> tuple[str, bool]:
+    """Render Sort by and Order controls and return (sort_by, ascending)."""
+    by_key = f"{prefix}_sort_by"
+    dir_key = f"{prefix}_sort_dir"
+
+    sort_by = sort_col.selectbox("Sort by", _SORT_OPTIONS, key=by_key)
+    if sort_by in _TEXT_SORT_OPTIONS:
+        dir_opts = ["A → Z (Asc)", "Z → A (Desc)"]
+        default_dir = "A → Z (Asc)"
+    else:
+        dir_opts = ["High → Low (Desc)", "Low → High (Asc)"]
+        default_dir = "High → Low (Desc)"
+
+    if st.session_state.get(dir_key) not in dir_opts:
+        st.session_state[dir_key] = default_dir
+
+    sort_dir = dir_col.selectbox("Order", dir_opts, key=dir_key)
+    ascending = sort_dir in {"A → Z (Asc)", "Low → High (Asc)"}
+    return sort_by, ascending
+
+
+def _sort_setup_df(df: pd.DataFrame, sort_by: str, ascending: bool) -> pd.DataFrame:
+    """Sort setup DataFrame on raw numeric/rank/text columns with missing values last."""
+    if df.empty:
+        return df
+
+    work = df.copy()
+    if sort_by == "Symbol (Alphabetical)":
+        work["_sort_key"] = work["symbol"].astype(str).str.strip().str.upper().replace({"": None, "NAN": None})
+    elif sort_by == "Pattern Setup":
+        work["_sort_key"] = (
+            work["setup_label"].astype(str).str.strip().str.upper().replace({"": None, "NAN": None, "NONE": None})
+        )
+    elif sort_by == "Screener Rating":
+        work["_sort_key"] = work["fund_rating"].map(_FUND_RANK)
+    else:
+        col_map = {
+            "Pattern Score": "priority_score",
+            "Close (₹)": "close",
+            "Head/Floor": "indicative_rr",
+            "T/O (Cr)": "median_turnover_cr",
+            "Deliv %": "median_delivery_pct",
+            "RSI (14)": "rsi_14",
+        }
+        target_col = col_map.get(sort_by, "priority_score")
+        work["_sort_key"] = pd.to_numeric(work[target_col], errors="coerce") if target_col in work.columns else float("nan")
+
+    work = work.sort_values(
+        by=["_sort_key", "priority_score", "median_turnover_cr"],
+        ascending=[ascending, False, False],
+        na_position="last",
+        kind="mergesort",
+    )
+    return work.drop(columns=["_sort_key"])
+
+
+def _render_setup_section(
+    title: str,
+    df: pd.DataFrame,
+    sort_prefix: str,
+    widget_prefix: str,
+    cur_wk: str,
+    cached_syms: set[str],
+    sync_label_name: str,
+    sync_batch_limit: int,
+    empty_message: str,
+    display_limit: int | None = None,
+) -> None:
+    st.subheader(f"{title} ({len(df)})")
+    if df.empty:
+        st.info(empty_message)
+        return
+
+    s_col, d_col, pick_col, chart_col, modal_col, sync_col = st.columns(
+        [1.45, 1.35, 1.35, 0.75, 0.9, 1.1],
+        vertical_alignment="bottom",
+    )
+    sort_by, ascending = _render_sort_controls(sort_prefix, s_col, d_col)
+    sorted_df = _sort_setup_df(df, sort_by, ascending)
+    view_df = sorted_df.head(display_limit) if display_limit is not None else sorted_df
+
+    syms = view_df["symbol"].tolist()
+    picked_sym = pick_col.selectbox(
+        "Stock",
+        syms,
+        key=f"{widget_prefix}_pick_{cur_wk}",
+    )
+    if chart_col.button("Chart", use_container_width=True, key=f"{widget_prefix}_chart_{cur_wk}"):
+        _jump_to_stock(picked_sym)
+    if modal_col.button("Scorecard", use_container_width=True, key=f"{widget_prefix}_modal_{cur_wk}"):
+        show_fundamental_modal(picked_sym)
+    missing = [s for s in syms if s not in cached_syms]
+    sync_lbl = f"Sync {sync_label_name} ({len(missing)})" if missing else f"Re-Sync {sync_label_name}"
+    if sync_col.button(sync_lbl, use_container_width=True, key=f"{widget_prefix}_sync_{cur_wk}"):
+        batch = missing[:sync_batch_limit] if missing else syms[:sync_batch_limit]
+        with st.spinner(f"Fetching Screener.in ratings for {len(batch)} {sync_label_name} stocks..."):
+            refresh_fundamentals_cache(batch, ttl_days=7, max_new_fetches=sync_batch_limit, pause_sec=0.8)
+        st.cache_data.clear()
+        st.rerun()
+
+    _render_wrapped_table(view_df)
 
 
 def _render_wrapped_table(df: pd.DataFrame) -> None:
@@ -899,52 +1018,30 @@ def main() -> None:
             key=f"dl_combined_{cur_wk}",
         )
 
-        p_hdr, p_pick, p_chart, p_modal, p_sync = st.columns([2.3, 1.5, 0.9, 1.0, 1.1])
-        p_hdr.subheader(f"Primary Setups ({len(prio)})")
-        if not prio.empty:
-            prio_syms = prio["symbol"].tolist()
-            p_sel = p_pick.selectbox("Primary Stock", prio_syms, label_visibility="collapsed", key=f"p_pick_{cur_wk}")
-            if p_chart.button("Chart", use_container_width=True, key=f"p_chart_{cur_wk}"):
-                _jump_to_stock(p_sel)
-            if p_modal.button("Scorecard", use_container_width=True, key=f"p_modal_{cur_wk}"):
-                show_fundamental_modal(p_sel)
-            missing_prio = [s for s in prio_syms if s not in cached_syms]
-            p_sync_lbl = f"Sync Priority ({len(missing_prio)})" if missing_prio else "Re-Sync Priority"
-            if p_sync.button(p_sync_lbl, use_container_width=True, key=f"p_sync_{cur_wk}"):
-                batch = missing_prio[:40] if missing_prio else prio_syms[:40]
-                with st.spinner(f"Fetching Screener.in ratings for {len(batch)} Primary stocks..."):
-                    refresh_fundamentals_cache(batch, ttl_days=7, max_new_fetches=40, pause_sec=0.8)
-                st.cache_data.clear()
-                st.rerun()
+        _render_setup_section(
+            title="Primary Setups",
+            df=prio,
+            sort_prefix="primary",
+            widget_prefix="p",
+            cur_wk=cur_wk,
+            cached_syms=cached_syms,
+            sync_label_name="Priority",
+            sync_batch_limit=40,
+            empty_message="No stocks match the current filter in the Primary tier for this week.",
+        )
 
-        if prio.empty:
-            st.info("No stocks match the current filter in the Primary tier for this week.")
-        else:
-            _render_wrapped_table(prio)
-
-        w_hdr, w_pick, w_chart, w_modal, w_sync = st.columns([2.3, 1.5, 0.9, 1.0, 1.1])
-        w_hdr.subheader(f"Secondary Watch ({len(watch)})")
-        if not watch.empty:
-            watch_top = watch.head(100)
-            watch_syms = watch_top["symbol"].tolist()
-            w_sel = w_pick.selectbox("Secondary Stock", watch_syms, label_visibility="collapsed", key=f"w_pick_{cur_wk}")
-            if w_chart.button("Chart", use_container_width=True, key=f"w_chart_{cur_wk}"):
-                _jump_to_stock(w_sel)
-            if w_modal.button("Scorecard", use_container_width=True, key=f"w_modal_{cur_wk}"):
-                show_fundamental_modal(w_sel)
-            missing_watch = [s for s in watch_syms if s not in cached_syms]
-            w_sync_lbl = f"Sync Secondary ({len(missing_watch)})" if missing_watch else "Re-Sync Secondary"
-            if w_sync.button(w_sync_lbl, use_container_width=True, key=f"w_sync_{cur_wk}"):
-                batch = missing_watch[:50] if missing_watch else watch_syms[:50]
-                with st.spinner(f"Fetching Screener.in ratings for {len(batch)} Secondary stocks..."):
-                    refresh_fundamentals_cache(batch, ttl_days=7, max_new_fetches=50, pause_sec=0.8)
-                st.cache_data.clear()
-                st.rerun()
-
-        if watch.empty:
-            st.info("No stocks match the current filter in the Watch tier for this week.")
-        else:
-            _render_wrapped_table(watch.head(100))
+        _render_setup_section(
+            title="Secondary Watch",
+            df=watch,
+            sort_prefix="secondary",
+            widget_prefix="w",
+            cur_wk=cur_wk,
+            cached_syms=cached_syms,
+            sync_label_name="Secondary",
+            sync_batch_limit=50,
+            empty_message="No stocks match the current filter in the Watch tier for this week.",
+            display_limit=100,
+        )
 
     elif page == "2. Stock Deep-Dive & Scenario Brief":
         symbols = sorted(scan_df["symbol"].unique().tolist())
