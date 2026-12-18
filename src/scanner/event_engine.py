@@ -64,6 +64,105 @@ def _make_event(
     )
 
 
+def _collect_support_levels(
+    row: pd.Series,
+    zones_now: list[ZoneRecord],
+) -> tuple[list[tuple[str, float]], list[tuple[str, float, float]], list[tuple[str, float]]]:
+    """Return (point_supports, demand_zone_bands, spring_levels) for the current bar."""
+    point_supports: list[tuple[str, float]] = []
+    spring_levels: list[tuple[str, float]] = []
+
+    for elen in (20, 50, 53, 63, 100, 200):
+        col = f"W_EMA_{elen}"
+        if col in row.index and pd.notna(row[col]):
+            val = float(row[col])
+            point_supports.append((col, val))
+            if elen in (100, 200):
+                spring_levels.append((col, val))
+
+    for slen in (7, 10):
+        col = f"st_{slen}_line"
+        if col in row.index and pd.notna(row[col]):
+            point_supports.append((f"ST_{slen}_3", float(row[col])))
+
+    for freq in ("Y", "HY", "Q", "M"):
+        p_col = f"{freq}_P"
+        p_val = float(row[p_col]) if p_col in row.index and pd.notna(row[p_col]) else None
+        if p_val is not None:
+            point_supports.append((p_col, p_val))
+            spring_levels.append((p_col, p_val))
+            r1_col, s1_col = f"{freq}_R1", f"{freq}_S1"
+            if r1_col in row.index and s1_col in row.index and pd.notna(row[r1_col]) and pd.notna(row[s1_col]):
+                tc = (float(row[r1_col]) + float(row[s1_col])) / 2.0
+                bc = 2.0 * p_val - tc
+                point_supports.append((f"{freq}_CPR_TC", tc))
+                point_supports.append((f"{freq}_CPR_BC", bc))
+
+        for sfx in ("Fib_S1", "Fib_S2", "Fib_S3"):
+            col = f"{freq}_{sfx}"
+            if col in row.index and pd.notna(row[col]):
+                val = float(row[col])
+                point_supports.append((col, val))
+                spring_levels.append((col, val))
+
+    demand_bands: list[tuple[str, float, float]] = []
+    for z in zones_now:
+        if z.state in ("ACTIVE", "CONFIRMED_FLIPPED") and "DEMAND" in z.current_role:
+            zl, zh = float(z.zone_low), float(z.zone_high)
+            demand_bands.append((z.zone_id, zl, zh))
+            spring_levels.append((z.zone_id, zl))
+
+    return point_supports, demand_bands, spring_levels
+
+
+def _is_in_prior_downtrend(
+    structure_df: pd.DataFrame,
+    bar_idx: int,
+    low: float,
+    prev_close: float,
+    atr: float,
+    lookback_weeks: int,
+    min_pullback_atr: float,
+) -> bool:
+    lb_start = max(0, bar_idx - lookback_weeks)
+    prior_slice = structure_df.iloc[lb_start:bar_idx]
+    if not prior_slice.empty:
+        max_prior_high = float(prior_slice["high"].max())
+        if (max_prior_high - min(low, prev_close)) >= min_pullback_atr * atr:
+            return True
+
+    red_slice = structure_df.iloc[max(0, bar_idx - 3) : bar_idx]
+    if int((red_slice["close"] < red_slice["open"]).sum()) >= 2:
+        return True
+
+    prev_row = structure_df.iloc[bar_idx - 1]
+    ema20 = prev_row.get("W_EMA_20", np.nan)
+    if pd.isna(ema20):
+        ema20 = structure_df.iloc[bar_idx].get("W_EMA_20", np.nan)
+    if pd.notna(ema20) and prev_close < float(ema20):
+        return True
+
+    return False
+
+
+def _is_at_structural_support(
+    low: float,
+    prev_low: float,
+    atr: float,
+    tol_atr: float,
+    point_supports: list[tuple[str, float]],
+    demand_bands: list[tuple[str, float, float]],
+) -> bool:
+    tol_px = tol_atr * atr
+    for _, lv in point_supports:
+        if abs(low - lv) <= tol_px or abs(prev_low - lv) <= tol_px:
+            return True
+    for _, zl, zh in demand_bands:
+        if (zl - tol_px <= low <= zh + tol_px) or (zl - tol_px <= prev_low <= zh + tol_px):
+            return True
+    return False
+
+
 def detect_events(
     structure_df: pd.DataFrame,
     zone_snapshots: list[list[ZoneRecord]],
@@ -73,18 +172,25 @@ def detect_events(
     tol = params.get("tolerances_atr_multiples", {})
     win = params.get("research_windows", {})
 
-    near_eng_atr = float(tol.get("near_engulfing_open_gap", 0.15))
+    near_eng_atr = float(tol.get("near_engulfing_open_gap", 0.50))
     st_prox_atr = float(tol.get("supertrend_proximity", 0.50))
     touch_atr = float(tol.get("zone_touch_band", 0.15))
     retest_atr = float(tol.get("zone_retest_band", 0.25))
     brk_atr = float(tol.get("breakout_buffer", 0.05))
     ct_guard_atr = float(tol.get("countertrend_overhead_guard", 1.50))
     merge_band_atr = float(tol.get("sr_cluster_merge_band", 0.35))
+    min_body_atr = float(tol.get("min_candle_body_atr", 0.30))
+    down_pullback_atr = float(tol.get("downtrend_min_pullback_atr", 1.5))
+    sup_touch_atr = float(tol.get("support_touch_tol_atr", 0.35))
 
     shakeout_window = int(win.get("shakeout_reentry_weeks", 4))
     base_min_weeks = int(win.get("confluence_base_min_weeks", 3))
     top_pct = float(win.get("close_strength_top_pct", 0.30))
     bot_pct = float(win.get("close_weakness_bottom_pct", 0.30))
+    down_lookback_w = int(win.get("downtrend_lookback_weeks", 8))
+    partial_rec = float(win.get("partial_engulf_min_recovery", 0.70))
+    nms_mid_ratio = float(win.get("near_morning_star_mid_body_ratio", 0.55))
+    nms_rec = float(win.get("near_morning_star_recovery", 0.45))
 
     events: dict[str, EventRecord] = {}
     recent_sz_rejections: dict[str, int] = {}
@@ -141,7 +247,7 @@ def detect_events(
                 if pz.state == "ACTIVE":
                     touched = h >= (z.zone_low - t_tol) and l <= (z.zone_high + t_tol)
 
-                    if c > z.zone_high + b_buf:
+                    if c > z.zone_high + b_buf and is_bull and close_pos >= 0.50:
                         _emit(
                             _make_event(
                                 isin, symbol, wk_start, know_dt, is_conf,
@@ -313,22 +419,40 @@ def detect_events(
         prev_bear = pc < po
         prev_bull = pc > po
 
-        if prev_bear and is_bull and o <= pc and c > po and body >= prev_body:
-            _emit(
-                _make_event(
-                    isin, symbol, wk_start, know_dt, is_conf,
-                    "STRICT_ENGULF", "BULLISH", "CANDLE", "CANDLE", c, st_reg, regime_tier, tight_overhead,
-                    f"Strict bullish engulfing ({o:.2f}->{c:.2f}) in {st_reg} regime.",
+        point_supports, demand_bands, spring_levels = _collect_support_levels(row, zones_now)
+        in_downtrend = _is_in_prior_downtrend(
+            structure_df, i, l, pc, atr, down_lookback_w, down_pullback_atr
+        )
+        at_support = _is_at_structural_support(
+            l, pl, atr, sup_touch_atr, point_supports, demand_bands
+        )
+        reversal_ctx = in_downtrend and at_support
+
+        if reversal_ctx and prev_bear and is_bull and body >= min_body_atr * atr:
+            if o <= pc and c > po and body >= prev_body and prev_body >= 0.20 * atr and close_pos >= 0.55:
+                _emit(
+                    _make_event(
+                        isin, symbol, wk_start, know_dt, is_conf,
+                        "STRICT_ENGULF", "BULLISH", "CANDLE", "CANDLE", c, st_reg, regime_tier, tight_overhead,
+                        f"Strict bullish engulfing ({o:.2f}->{c:.2f}) at support in {st_reg} regime.",
+                    )
                 )
-            )
-        elif prev_bear and is_bull and (pc < o <= pc + near_eng_atr * atr) and c > po and body >= prev_body:
-            _emit(
-                _make_event(
-                    isin, symbol, wk_start, know_dt, is_conf,
-                    "NEAR_ENGULF", "BULLISH", "CANDLE", "CANDLE", c, st_reg, regime_tier, tight_overhead,
-                    f"Near-bullish engulfing (gap within {near_eng_atr} ATR) in {st_reg} regime.",
+            elif (pc < o <= pc + near_eng_atr * atr) and c > po and body >= prev_body and close_pos >= 0.55:
+                _emit(
+                    _make_event(
+                        isin, symbol, wk_start, know_dt, is_conf,
+                        "NEAR_ENGULF", "BULLISH", "CANDLE", "CANDLE", c, st_reg, regime_tier, tight_overhead,
+                        f"Near-bullish engulfing (gap within {near_eng_atr} ATR) at support in {st_reg} regime.",
+                    )
                 )
-            )
+            elif o > pc and c >= pc + partial_rec * prev_body and close_pos >= 0.60:
+                _emit(
+                    _make_event(
+                        isin, symbol, wk_start, know_dt, is_conf,
+                        "PARTIAL_ENGULF", "BULLISH", "CANDLE", "CANDLE", c, st_reg, regime_tier, tight_overhead,
+                        f"Partial/gap-up bullish engulfing ({o:.2f}->{c:.2f}) at support in {st_reg} regime.",
+                    )
+                )
 
         if prev_bull and is_bear and o >= pc and c < po and body >= prev_body:
             _emit(
@@ -339,24 +463,44 @@ def detect_events(
                 )
             )
 
-        if i >= 2:
+        if reversal_ctx and i >= 2 and is_bull and body >= min_body_atr * atr and close_pos >= 0.55:
             p2 = structure_df.iloc[i - 2]
             p2o, p2c = float(p2["open"]), float(p2["close"])
             p2_body = abs(p2c - p2o)
-            if (
-                p2c < p2o
-                and p2_body >= 0.4 * atr
-                and prev_body <= 0.45 * p2_body
-                and is_bull
-                and c >= (p2o + p2c) / 2.0
-            ):
+            p2_bear = p2c < p2o
+            if p2_bear and p2_body >= 0.40 * atr and prev_body <= 0.45 * p2_body and c >= (p2o + p2c) / 2.0:
                 _emit(
                     _make_event(
                         isin, symbol, wk_start, know_dt, is_conf,
                         "MORNING_STAR", "BULLISH", "CANDLE", "CANDLE", c, st_reg, regime_tier, tight_overhead,
-                        f"3-week Morning Star closing at {c:.2f} in {st_reg} regime.",
+                        f"3-week Morning Star closing at {c:.2f} at support in {st_reg} regime.",
                     )
                 )
+            elif (
+                p2_bear
+                and p2_body >= 0.35 * atr
+                and prev_body <= nms_mid_ratio * p2_body
+                and c >= p2c + nms_rec * p2_body
+            ):
+                _emit(
+                    _make_event(
+                        isin, symbol, wk_start, know_dt, is_conf,
+                        "NEAR_MORNING_STAR", "BULLISH", "CANDLE", "CANDLE", c, st_reg, regime_tier, tight_overhead,
+                        f"3-week Near Morning Star closing at {c:.2f} at support in {st_reg} regime.",
+                    )
+                )
+
+        if reversal_ctx and is_bull and close_pos >= 0.50:
+            for lvl_id, lvl_val in spring_levels:
+                if l < lvl_val and c > lvl_val:
+                    _emit(
+                        _make_event(
+                            isin, symbol, wk_start, know_dt, is_conf,
+                            "SHAKEOUT_RECLAIM", "BULLISH", lvl_id, lvl_id, c, st_reg, regime_tier, tight_overhead,
+                            f"Spring / shakeout reclaim: dipped below {lvl_id} ({lvl_val:.2f}) to {l:.2f} and closed bullish at {c:.2f}.",
+                        )
+                    )
+                    break
 
         if lower_wick >= 2.0 * max(body, 0.05 * rng) and upper_wick <= 0.25 * rng and close_pos >= 0.65:
             _emit(

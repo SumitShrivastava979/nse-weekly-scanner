@@ -29,7 +29,7 @@ indicators:
   price_mode_default: "split_only"
 
 tolerances_atr_multiples:
-  near_engulfing_open_gap: 0.15
+  near_engulfing_open_gap: 0.50
   supertrend_proximity: 0.50
   sr_cluster_merge_band: 0.35
   zone_touch_band: 0.15
@@ -38,6 +38,12 @@ tolerances_atr_multiples:
   invalidation_buffer: 0.15
   countertrend_overhead_guard: 1.50
   distant_zone_cutoff: 6.00
+  min_candle_body_atr: 0.30
+  max_candle_body_atr: 2.2
+  max_ema20_extension_atr: 2.8
+  max_breakout_extension_atr: 1.5
+  downtrend_min_pullback_atr: 1.5
+  support_touch_tol_atr: 0.35
 
 research_windows:
   max_zone_retests: 3
@@ -45,6 +51,10 @@ research_windows:
   confluence_base_min_weeks: 3
   close_strength_top_pct: 0.30
   close_weakness_bottom_pct: 0.30
+  partial_engulf_min_recovery: 0.70
+  near_morning_star_mid_body_ratio: 0.55
+  near_morning_star_recovery: 0.45
+  downtrend_lookback_weeks: 8
 
 portfolio_monitoring:
   enable_daily_portfolio_scan: false

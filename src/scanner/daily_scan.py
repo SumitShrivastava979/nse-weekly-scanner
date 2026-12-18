@@ -24,7 +24,16 @@ DAILY_DIR = PARQUET_DIR / "daily_by_isin"
 CONFIG_FILE = ROOT / "config" / "strategy_params.yaml"
 DB_FILE = ROOT / "data" / "scanner_state.duckdb"
 
-CANDLE_SET = {"STRICT_ENGULF", "NEAR_ENGULF", "MORNING_STAR", "HAMMER_REJECT"}
+PRIMARY_REVERSAL_SET = {
+    "STRICT_ENGULF",
+    "NEAR_ENGULF",
+    "PARTIAL_ENGULF",
+    "MORNING_STAR",
+    "NEAR_MORNING_STAR",
+    "SHAKEOUT_RECLAIM",
+}
+SECONDARY_CANDLE_SET = {"HAMMER_REJECT"}
+CANDLE_SET = PRIMARY_REVERSAL_SET | SECONDARY_CANDLE_SET
 RETEST_SET = {"BREAKOUT_RETEST", "DEMAND_RETEST", "ST_BOUNCE", "DEMAND_RECOVERY", "SUPPORT_RECLAIM"}
 GOLDEN_CROSS_SET = {"EMA_50_100_BULL", "EMA_50_200_BULL", "EMA_100_200_BULL"}
 
@@ -35,16 +44,47 @@ def compute_granular_score(
     ev_types: set[str],
     ladder: dict[str, Any],
     deliv_pct: float,
+    params: dict[str, Any] | None = None,
+    latest_zones: list[Any] | None = None,
+    clean_events: list[Any] | None = None,
 ) -> tuple[float, str]:
+    tol = (params or {}).get("tolerances_atr_multiples", {})
+    max_body_atr = float(tol.get("max_candle_body_atr", 2.2))
+    max_ema20_ext_atr = float(tol.get("max_ema20_extension_atr", 2.8))
+    max_brk_ext_atr = float(tol.get("max_breakout_extension_atr", 1.5))
+
     row = struct_df.iloc[bar_idx]
+    o = float(row["open"])
     c = float(row["close"])
     l = float(row["low"])
+    body = abs(c - o)
     atr = float(row["atr_14"]) if pd.notna(row.get("atr_14")) and row["atr_14"] > 0 else max(c * 0.03, 1e-6)
     st_reg = str(row["st_regime"])
 
+    w_rsi9 = row.get("hm_rsi9", np.nan)
+    prev_w_rsi9 = struct_df.iloc[bar_idx - 1].get("hm_rsi9", np.nan) if bar_idx >= 1 else np.nan
+    hm_green = pd.notna(w_rsi9) and float(w_rsi9) >= 50.0
+    hm_turned_green = pd.notna(prev_w_rsi9) and float(prev_w_rsi9) < 50.0 and hm_green
+    w_bull = bool(row.get("hm_bull_zone", False))
+    w_white = bool(row.get("hm_early_white", False))
+    w_cross = bool(row.get("hm_bull_cross", False))
+
+    closed_above_sd_zone = bool(
+        ev_types & {"SUPPLY_BREAKOUT", "DEMAND_RECOVERY", "SUPPORT_RECLAIM", "BREAKOUT_RETEST", "DEMAND_RETEST"}
+    ) or any(
+        c > float(z.zone_high) and l <= float(z.zone_high) + 0.5 * atr
+        for z in (latest_zones or [])
+        if getattr(z, "state", None) in ("ACTIVE", "BROKEN_CANDIDATE_FLIP", "CONFIRMED_FLIPPED")
+    )
+
     has_brk = "SUPPLY_BREAKOUT" in ev_types
     has_shk = "SHAKEOUT_REENTRY" in ev_types
-    has_cnd = bool(ev_types & CANDLE_SET)
+    has_reclaim = "SHAKEOUT_RECLAIM" in ev_types
+    has_primary_rev = bool(ev_types & PRIMARY_REVERSAL_SET)
+    qualifying_cnd = set(ev_types & PRIMARY_REVERSAL_SET)
+    if hm_green or hm_turned_green or closed_above_sd_zone:
+        qualifying_cnd |= (ev_types & SECONDARY_CANDLE_SET)
+    has_cnd = bool(qualifying_cnd)
     has_ret = bool(ev_types & RETEST_SET)
     has_base = "CONFLUENCE_BASE" in ev_types
 
@@ -66,22 +106,27 @@ def compute_granular_score(
         for k in ["W_EMA_20", "W_EMA_50", "W_EMA_100", "W_EMA_200"]
     )
 
-    is_post_downtrend_rev = (st_reg != "Buy/Buy") and (has_cnd or has_base) and (at_major_support or recent_gc)
+    is_post_downtrend_rev = (st_reg != "Buy/Buy") and (
+        has_primary_rev or ((has_cnd or has_base) and (at_major_support or recent_gc))
+    )
 
     # Gate 1: Must be Buy/Buy OR verified post-downtrend reversal / golden cross
     if st_reg != "Buy/Buy" and not is_post_downtrend_rev and not (st_reg == "Buy/Sell" and recent_gc and (has_cnd or has_ret)):
         return 0.0, "NONE"
 
-    # Gate 2: Require decisive trigger (reject standalone retests & mid-air candles)
-    if not (has_shk or has_brk or has_base or recent_gc or (has_cnd and (has_ret or at_major_support or near_any_ema))):
+    # Gate 2: Require decisive trigger (reject standalone secondary candles & mid-air retests)
+    if not (
+        has_shk
+        or has_brk
+        or has_base
+        or recent_gc
+        or has_primary_rev
+        or (has_cnd and (has_ret or at_major_support or near_any_ema))
+    ):
         return 0.0, "NONE"
 
-    # Gate 3: Active Weekly HM support & not overextended (>= 76)
-    w_rsi9 = row.get("hm_rsi9", np.nan)
-    w_bull = bool(row.get("hm_bull_zone", False))
-    w_white = bool(row.get("hm_early_white", False))
-    w_cross = bool(row.get("hm_bull_cross", False))
-    if pd.isna(w_rsi9) or w_rsi9 >= 76.0 or not (w_bull or w_rsi9 > 50.0 or w_white or w_cross):
+    # Gate 3: Active Weekly HM support & not overextended (>= 75)
+    if pd.isna(w_rsi9) or float(w_rsi9) >= 75.0 or not (w_bull or hm_green or hm_turned_green or w_white or w_cross):
         return 0.0, "NONE"
 
     # Gate 4: Minimum overhead room (avoid buying directly into an immediate resistance ceiling)
@@ -90,6 +135,18 @@ def compute_granular_score(
     has_room = (pd.notna(rr) and rr >= 0.45) or (pd.notna(up_atr) and up_atr >= 0.65)
     if not has_room and not (has_shk or has_brk):
         return 0.0, "NONE"
+
+    # Gate 5: Anti-chase Extension Guard
+    if body > max_body_atr * atr:
+        return 0.0, "NONE"
+    e20 = row.get("W_EMA_20", np.nan)
+    if pd.notna(e20) and (c - float(e20)) > max_ema20_ext_atr * atr:
+        return 0.0, "NONE"
+    if has_brk and clean_events and latest_zones:
+        brk_ids = {e.target_id for e in clean_events if e.event_type == "SUPPLY_BREAKOUT"}
+        brk_zones = [z for z in latest_zones if z.zone_id in brk_ids]
+        if brk_zones and all((c - float(z.zone_high)) > max_brk_ext_atr * atr for z in brk_zones):
+            return 0.0, "NONE"
 
     # --- PILLAR 1: SuperTrend Regime (24 pts) ---
     p1_st = 0.0
@@ -100,9 +157,9 @@ def compute_granular_score(
             if any(r != "Buy/Buy" for r in prev_regs):
                 p1_st += 3.0
     elif st_reg == "Buy/Sell":
-        p1_st = 15.0 if (recent_gc or at_major_support) else 11.0
+        p1_st = 16.0 if (has_primary_rev or recent_gc or at_major_support) else 11.0
     else:
-        p1_st = 12.0 if is_post_downtrend_rev else 0.0
+        p1_st = (14.0 if has_primary_rev else 12.0) if is_post_downtrend_rev else 0.0
 
     # --- PILLAR 2: Weekly EMAs 50/100/200 & Golden Crosses (18 pts) ---
     e50 = row.get("W_EMA_50", np.nan)
@@ -115,7 +172,7 @@ def compute_granular_score(
         p2_ema += 8.5
     elif pd.notna(e50) and c > e50:
         p2_ema += 5.5
-    elif at_major_support:
+    elif at_major_support or has_primary_rev:
         p2_ema += 4.5
 
     if recent_gc:
@@ -127,21 +184,35 @@ def compute_granular_score(
     # --- PILLAR 3: Structural Trigger, Fib/Pivot Headroom & Delivery (28 pts) ---
     p3_trig = 0.0
     setup_label = "NONE"
+    strict_rev_hits = qualifying_cnd & {"STRICT_ENGULF", "MORNING_STAR"}
+    near_rev_hits = qualifying_cnd & {"PARTIAL_ENGULF", "NEAR_ENGULF", "NEAR_MORNING_STAR"}
+
     if has_shk:
         p3_trig = 18.0
         setup_label = "SHAKEOUT_REENTRY"
     elif has_brk and has_cnd:
         p3_trig = 17.0
         setup_label = "BREAKOUT + BULL_CANDLE"
+    elif has_reclaim:
+        p3_trig = 16.0
+        setup_label = "SHAKEOUT_RECLAIM" if st_reg == "Buy/Buy" else "REVERSAL_SHAKEOUT_RECLAIM"
     elif has_brk:
         p3_trig = 15.5
         setup_label = "SUPPLY_BREAKOUT"
     elif has_base:
         p3_trig = 15.0
         setup_label = "CONFLUENCE_BASE"
+    elif strict_rev_hits:
+        cnd_name = sorted(strict_rev_hits)[0]
+        p3_trig = 16.0 if has_ret else 15.5
+        setup_label = f"REVERSAL_{cnd_name}" if st_reg != "Buy/Buy" else cnd_name
+    elif near_rev_hits:
+        cnd_name = sorted(near_rev_hits)[0]
+        p3_trig = 15.5 if has_ret else 14.5
+        setup_label = f"REVERSAL_{cnd_name}" if st_reg != "Buy/Buy" else cnd_name
     elif is_post_downtrend_rev:
         p3_trig = 14.5
-        cnd_name = sorted(ev_types & CANDLE_SET)[0] if (ev_types & CANDLE_SET) else "BASE"
+        cnd_name = sorted(qualifying_cnd)[0] if qualifying_cnd else "BASE"
         setup_label = f"REVERSAL_{cnd_name}"
     elif has_cnd and has_ret:
         p3_trig = 14.5
@@ -151,7 +222,7 @@ def compute_granular_score(
         setup_label = "GOLDEN_CROSS_TRIGGER"
     elif has_cnd and (at_major_support or near_any_ema):
         p3_trig = 13.0
-        setup_label = sorted(ev_types & CANDLE_SET)[0]
+        setup_label = sorted(qualifying_cnd)[0]
     elif recent_gc:
         p3_trig = 11.5
         setup_label = sorted(ev_types & GOLDEN_CROSS_SET)[0] if (ev_types & GOLDEN_CROSS_SET) else "EMA_GOLDEN_CROSS"
@@ -168,7 +239,7 @@ def compute_granular_score(
     p3_struct = min(28.0, p3_trig + p3_room + p3_deliv)
 
     # --- PILLAR 4: Hilega-Milega Multi-TF (25 pts: Weekly 16 + Monthly 5 + Daily 4) ---
-    p4_w = 16.0 if w_bull else (13.0 if w_rsi9 > 50.0 else (11.0 if (w_cross or w_white) else 0.0))
+    p4_w = 16.0 if w_bull else (13.0 if hm_green else (11.0 if (w_cross or w_white) else 0.0))
 
     m_rsi9 = row.get("m_hm_rsi9", np.nan)
     m_bull = bool(row.get("m_hm_bull_zone", False))
@@ -247,7 +318,16 @@ def _score_symbol(args: tuple[str, dict[str, Any], dict[str, Any], dict[str, Any
         deliv = meta.get("median_delivery_pct", np.nan)
 
         ladder = build_obstacle_ladder(last, snaps[-1], merge_band_atr=tol["sr_cluster_merge_band"])
-        score, setup_label = compute_granular_score(struct, last_idx, ev_types, ladder, deliv)
+        score, setup_label = compute_granular_score(
+            struct,
+            last_idx,
+            ev_types,
+            ladder,
+            deliv,
+            params=params,
+            latest_zones=snaps[-1],
+            clean_events=clean_events,
+        )
 
         r1 = ladder["nearest_resistance_1"]
         s1 = ladder["nearest_support_1"]
